@@ -11,8 +11,8 @@ Write-Host "Upgrades pip and installing packaging tools..." -ForegroundColor Cya
 python -m pip install --upgrade pip
 pip install setuptools wheel Cython packaging
 
-Write-Host "Installing PyTorch 2.6.0 with CUDA 12.4 support..." -ForegroundColor Cyan
-pip install torch --index-url https://download.pytorch.org/whl/cu124
+Write-Host "Installing PyTorch 2.7.0+ with CUDA 12.8 support (compatible with Blackwell RTX 5070)..." -ForegroundColor Cyan
+pip install "torch>=2.7.0" --index-url https://download.pytorch.org/whl/cu128
 
 Write-Host "Installing remaining requirements from requirements.txt..." -ForegroundColor Cyan
 pip install -r requirements.txt

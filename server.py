@@ -79,6 +79,11 @@ async def websocket_endpoint(websocket: WebSocket):
             # Receive message from WebSocket
             message = await websocket.receive()
             
+            # Check for client disconnect
+            if message.get("type") == "websocket.disconnect":
+                logger.info("Client disconnected from ASR WebSocket (received disconnect message).")
+                break
+            
             if "bytes" in message:
                 data = message["bytes"]
                 audio_accumulator.extend(data)

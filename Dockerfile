@@ -1,26 +1,31 @@
 FROM python:3.12-slim
 
-# Install system dependencies (libsndfile for audio, g++ and git for building nemo)
-ENV DEBIAN_FRONTEND=noninteractive
+# Set environment variables for non-interactive installs and unbuffered Python
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1
+
+# Install persistent runtime dependencies (libsndfile for audio, ffmpeg for media processing)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    g++ \
-    git \
     libsndfile1 \
     ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Upgrade pip and install packaging tools
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir Cython packaging
-
-# Pre-install PyTorch with CUDA 12.4 support (compatible with host's 12.9 driver)
-RUN pip install --no-cache-dir "torch>=2.6.0" --index-url https://download.pytorch.org/whl/cu124
-
-# Copy requirements and install dependencies (including nemo_toolkit and nvidia-pipecat)
+# Copy requirements file first for caching
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+
+# Install build dependencies, build PyTorch/NeMo, preload model, and purge build tools in a single layer to minimize image size
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    g++ \
+    git \
+    && pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir Cython packaging \
+    && pip install --no-cache-dir "torch>=2.7.0" --index-url https://download.pytorch.org/whl/cu128 \
+    && pip install --no-cache-dir -r requirements.txt \
+    && python -c "import nemo.collections.asr as nemo_asr; nemo_asr.models.ASRModel.from_pretrained('nvidia/parakeet_realtime_eou_120m-v1')" \
+    && apt-get purge -y --auto-remove g++ git \
+    && rm -rf /var/lib/apt/lists/*
 
 # Copy application files
 COPY client/ ./client/
@@ -29,7 +34,5 @@ COPY nemo_utils.py .
 COPY server.py .
 
 EXPOSE 8000
-
-ENV PYTHONUNBUFFERED=1
 
 CMD ["python", "server.py"]

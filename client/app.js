@@ -182,11 +182,20 @@ function handleAsrMessage(data) {
     }
 
     if (isFinal) {
-        finalizeCurrentTurn(cleanText);
+        if (cleanText) {
+            interimText = (interimText ? interimText + " " : "") + cleanText;
+        }
+        finalizeCurrentTurn(interimText);
     } else {
         // Interim update
         if (cleanText) {
-            interimText = cleanText;
+            // Clear any pending timeout since we got a new message
+            if (finalizationTimeout) {
+                clearTimeout(finalizationTimeout);
+                finalizationTimeout = null;
+            }
+
+            interimText = (interimText ? interimText + " " : "") + cleanText;
             renderTranscript();
 
             // Set a timeout to auto-finalize if no new words are spoken for 1.5 seconds
