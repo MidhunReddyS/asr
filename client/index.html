@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Real-Time Automatic Speech Recognition (ASR) utilizing NVIDIA NeMo. Connect your voice stream via WebSocket for live low-latency transcription.">
+    <title>NVIDIA NeMo Real-Time ASR Server</title>
+    
+    <!-- Import Outfit and Inter fonts from Google Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;600;800&display=swap" rel="stylesheet">
+    
+    <style>
+        :root {
+            --bg-color: #0b0f19;
+            --card-bg: rgba(17, 24, 39, 0.7);
+            --card-border: rgba(255, 255, 255, 0.08);
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --accent-glow: #0ea5e9;
+            --accent-purple: #a855f7;
+            --status-connected: #10b981;
+            --status-disconnected: #ef4444;
+            --status-connecting: #f59e0b;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            background-color: var(--bg-color);
+            background-image: 
+                radial-gradient(circle at 10% 20%, rgba(14, 165, 233, 0.1) 0%, transparent 40%),
+                radial-gradient(circle at 90% 80%, rgba(168, 85, 247, 0.1) 0%, transparent 40%);
+            background-attachment: fixed;
+            color: var(--text-primary);
+            font-family: 'Inter', sans-serif;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            overflow-x: hidden;
+        }
+
+        header {
+            width: 100%;
+            max-width: 1200px;
+            padding: 2.5rem 1.5rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .logo-section h1 {
+            font-family: 'Outfit', sans-serif;
+            font-size: 1.8rem;
+            font-weight: 800;
+            letter-spacing: -0.03em;
+            background: linear-gradient(135deg, #38bdf8 0%, #a855f7 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .logo-section h1::before {
+            content: "";
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            background: var(--accent-glow);
+            border-radius: 50%;
+            box-shadow: 0 0 10px var(--accent-glow);
+        }
+
+        .status-container {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            background: var(--card-bg);
+            border: 1px solid var(--card-border);
+            padding: 0.5rem 1rem;
+            border-radius: 9999px;
+            backdrop-filter: blur(12px);
+        }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background-color: var(--status-disconnected);
+            box-shadow: 0 0 8px var(--status-disconnected);
+            transition: all 0.3s ease;
+        }
+
+        .status-dot.connected {
+            background-color: var(--status-connected);
+            box-shadow: 0 0 8px var(--status-connected);
+        }
+
+        .status-dot.connecting {
+            background-color: var(--status-connecting);
+            box-shadow: 0 0 8px var(--status-connecting);
+            animation: pulse-warn 1.5s infinite;
+        }
+
+        .status-text {
+            font-size: 0.85rem;
+            font-weight: 500;
+            color: var(--text-secondary);
+        }
+
+        main {
+            width: 100%;
+            max-width: 1200px;
+            padding: 0 1.5rem 3rem;
+            display: grid;
+            grid-template-columns: 1fr 320px;
+            gap: 2rem;
+            flex-grow: 1;
+        }
+
+        @media (max-width: 900px) {
+            main {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .control-panel {
+            background: var(--card-bg);
+            border: 1px solid var(--card-border);
+            border-radius: 24px;
+            padding: 2.5rem;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 2rem;
+            backdrop-filter: blur(16px);
+            position: relative;
+            overflow: hidden;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
+        }
+
+        .mic-button-wrapper {
+            position: relative;
+            width: 140px;
+            height: 140px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .mic-button {
+            width: 100px;
+            height: 100px;
+            border-radius: 50%;
+            border: none;
+            background: linear-gradient(135deg, #0284c7 0%, #7c3aed 100%);
+            color: white;
+            cursor: pointer;
+            outline: none;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 8px 24px rgba(124, 58, 237, 0.3);
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            z-index: 2;
+        }
+
+        .mic-button:hover {
+            transform: scale(1.05);
+            box-shadow: 0 12px 32px rgba(124, 58, 237, 0.5);
+        }
+
+        .mic-button:active {
+            transform: scale(0.95);
+        }
+
+        .mic-button svg {
+            width: 38px;
+            height: 38px;
+            fill: currentColor;
+            transition: transform 0.3s ease;
+        }
+
+        .mic-button.recording {
+            background: #ef4444;
+            box-shadow: 0 0 30px rgba(239, 68, 68, 0.6);
+        }
+
+        .mic-button.recording svg {
+            transform: scale(1.1);
+        }
+
+        .pulse-ring {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            border-radius: 50%;
+            border: 2px solid var(--accent-glow);
+            opacity: 0;
+            z-index: 1;
+            box-sizing: border-box;
+        }
+
+        .mic-button.recording ~ .pulse-ring {
+            animation: pulse-ring-anim 2s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+        }
+
+        @keyframes pulse-ring-anim {
+            0% {
+                transform: scale(0.7);
+                opacity: 0.8;
+            }
+            80%, 100% {
+                transform: scale(1.3);
+                opacity: 0;
+            }
+        }
+
+        @keyframes pulse-warn {
+            0%, 100% { opacity: 0.6; }
+            50% { opacity: 1; }
+        }
+
+        .control-status-text {
+            font-size: 1.1rem;
+            font-weight: 600;
+            color: var(--text-secondary);
+            text-align: center;
+            letter-spacing: -0.01em;
+        }
+
+        .control-actions {
+            display: flex;
+            gap: 1rem;
+            width: 100%;
+        }
+
+        .btn {
+            flex: 1;
+            padding: 0.8rem 1.5rem;
+            border-radius: 12px;
+            border: 1px solid var(--card-border);
+            background: rgba(255, 255, 255, 0.03);
+            color: var(--text-primary);
+            font-weight: 600;
+            font-size: 0.9rem;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+
+        .btn:hover:not(:disabled) {
+            background: rgba(255, 255, 255, 0.08);
+            border-color: rgba(255, 255, 255, 0.15);
+        }
+
+        .btn:disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+        }
+
+        .transcript-panel {
+            background: var(--card-bg);
+            border: 1px solid var(--card-border);
+            border-radius: 24px;
+            padding: 2.5rem;
+            display: flex;
+            flex-direction: column;
+            gap: 1.5rem;
+            backdrop-filter: blur(16px);
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
+            min-height: 400px;
+        }
+
+        .panel-title {
+            font-family: 'Outfit', sans-serif;
+            font-size: 1.3rem;
+            font-weight: 600;
+            color: var(--text-primary);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .live-transcript-box {
+            flex-grow: 1;
+            border-radius: 16px;
+            background: rgba(0, 0, 0, 0.2);
+            padding: 1.5rem;
+            overflow-y: auto;
+            font-size: 1.1rem;
+            line-height: 1.7;
+            max-height: 350px;
+            min-height: 250px;
+            border: 1px solid rgba(255, 255, 255, 0.03);
+            position: relative;
+        }
+
+        .live-text {
+            color: var(--text-primary);
+        }
+
+        .interim-text {
+            color: #38bdf8;
+            font-style: italic;
+            border-bottom: 2px dashed rgba(56, 189, 248, 0.3);
+            padding-bottom: 2px;
+        }
+
+        .empty-transcript-msg {
+            color: var(--text-secondary);
+            font-size: 1rem;
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            width: 80%;
+            pointer-events: none;
+        }
+
+        .sidebar {
+            display: flex;
+            flex-direction: column;
+            gap: 1.5rem;
+        }
+
+        .metrics-card {
+            background: var(--card-bg);
+            border: 1px solid var(--card-border);
+            border-radius: 20px;
+            padding: 1.5rem;
+            backdrop-filter: blur(16px);
+        }
+
+        .metrics-card h3 {
+            font-family: 'Outfit', sans-serif;
+            font-size: 1rem;
+            font-weight: 600;
+            color: var(--text-secondary);
+            margin-bottom: 1.25rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        .metric-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0.75rem 0;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+        }
+
+        .metric-row:last-child {
+            border-bottom: none;
+        }
+
+        .metric-label {
+            font-size: 0.85rem;
+            color: var(--text-secondary);
+        }
+
+        .metric-value {
+            font-family: 'Outfit', sans-serif;
+            font-size: 1.1rem;
+            font-weight: 600;
+            color: var(--text-primary);
+        }
+
+        .metric-value.highlight {
+            color: var(--accent-glow);
+        }
+
+        .metric-progress {
+            width: 100%;
+            height: 6px;
+            background: rgba(255, 255, 255, 0.05);
+            border-radius: 999px;
+            margin-top: 0.25rem;
+            overflow: hidden;
+        }
+
+        .metric-progress-bar {
+            height: 100%;
+            width: 0%;
+            background: linear-gradient(90deg, var(--accent-glow), var(--accent-purple));
+            border-radius: 999px;
+            transition: width 0.3s ease;
+        }
+
+        .audio-wave-visualizer {
+            width: 100%;
+            height: 50px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 3px;
+        }
+
+        .wave-bar {
+            width: 3px;
+            height: 5px;
+            background-color: rgba(14, 165, 233, 0.3);
+            border-radius: 99px;
+            transition: height 0.05s ease, background-color 0.3s ease;
+        }
+
+        .mic-button.recording ~ .audio-wave-visualizer .wave-bar {
+            background-color: var(--accent-glow);
+        }
+
+        /* Narration Notepad Layout */
+        .narration-text {
+            font-size: 1.15rem;
+            line-height: 1.8;
+            color: var(--text-primary);
+            white-space: pre-wrap;
+            word-wrap: break-word;
+        }
+
+        .finalized-text {
+            color: var(--text-primary);
+        }
+
+        .interim-text {
+            color: #38bdf8;
+            font-style: italic;
+            border-bottom: 1.5px dashed rgba(56, 189, 248, 0.4);
+            padding-bottom: 2px;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <div class="logo-section">
+            <h1 id="main-title">NeMo ASR Live</h1>
+        </div>
+        <div class="status-container">
+            <div id="status-dot" class="status-dot"></div>
+            <div id="status-text" class="status-text">Disconnected</div>
+        </div>
+    </header>
+
+    <main>
+        <div class="transcript-panel">
+            <div class="panel-title">
+                <span>Real-Time Dictation</span>
+                <span style="font-size: 0.8rem; color: var(--text-secondary); font-weight: normal;">Parakeet Streaming ASR</span>
+            </div>
+            <div id="live-transcript-box" class="live-transcript-box">
+                <div id="narration-text" class="narration-text">
+                    <span id="finalized-text" class="finalized-text"></span>
+                    <span id="interim-text" class="interim-text"></span>
+                </div>
+                <div id="empty-transcript-msg" class="empty-transcript-msg">
+                    Click the microphone button to start dictating.
+                </div>
+            </div>
+        </div>
+
+        <div class="sidebar">
+            <div class="control-panel">
+                <div class="mic-button-wrapper">
+                    <button id="mic-button" class="mic-button" aria-label="Start Voice Recording" disabled>
+                        <!-- Mic Icon -->
+                        <svg viewBox="0 0 24 24" id="mic-icon">
+                            <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z"/>
+                        </svg>
+                    </button>
+                    <div class="pulse-ring"></div>
+                </div>
+                
+                <div id="control-status-text" class="control-status-text">
+                    Server Offline
+                </div>
+
+                <div class="audio-wave-visualizer" id="wave-visualizer">
+                    <!-- Javascript will append 30 bars here -->
+                </div>
+
+                <div class="control-actions">
+                    <button id="reset-button" class="btn" disabled>Reset Model</button>
+                </div>
+            </div>
+
+            <div class="metrics-card">
+                <h3>Session Metrics</h3>
+                
+                <div class="metric-row">
+                    <div>
+                        <div class="metric-label">EOU (End of Utterance) Prob</div>
+                        <div class="metric-progress">
+                            <div id="eou-progress-bar" class="metric-progress-bar"></div>
+                        </div>
+                    </div>
+                    <div id="eou-value" class="metric-value">0.0%</div>
+                </div>
+
+                <div class="metric-row">
+                    <div>
+                        <div class="metric-label">EOB (End of Block) Prob</div>
+                        <div class="metric-progress">
+                            <div id="eob-progress-bar" class="metric-progress-bar"></div>
+                        </div>
+                    </div>
+                    <div id="eob-value" class="metric-value">0.0%</div>
+                </div>
+
+                <div class="metric-row">
+                    <span class="metric-label">Inference Time</span>
+                    <span id="processing-time-value" class="metric-value highlight">-- ms</span>
+                </div>
+
+                <div class="metric-row">
+                    <span class="metric-label">EOU Latency</span>
+                    <span id="eou-latency-value" class="metric-value">-- ms</span>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <!-- Import our custom client javascript module -->
+    <script src="/client/app.js?v=4"></script>
+</body>
+</html>

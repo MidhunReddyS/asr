@@ -1,0 +1,33 @@
+version: '3.8'
+
+services:
+  asr-server:
+    build: .
+    container_name: nemo-asr-server
+    ports:
+      - "8000:8000"
+    environment:
+      # Model to load. nvidia/parakeet_realtime_eou_120m-v1 is the real-time EOU model.
+      - ASR_MODEL=nvidia/parakeet_realtime_eou_120m-v1
+      
+      # Device to run on. Set to 'cpu' if you don't have an NVIDIA GPU or Container Toolkit.
+      - ASR_DEVICE=cuda
+      
+      - ASR_SAMPLE_RATE=16000
+      - ASR_CHUNK_SIZE_IN_SECS=0.08
+    volumes:
+      # Cache downloaded models on the host machine to avoid redownloading them on container start.
+      - nemo-cache:/root/.cache
+      
+    # GPU Allocation config. 
+    # NOTE: If you are running on CPU, comment out the entire 'deploy' block below and change ASR_DEVICE to 'cpu'.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  nemo-cache:
