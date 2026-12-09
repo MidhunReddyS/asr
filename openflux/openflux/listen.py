@@ -107,14 +107,32 @@ class ListenConnection:
                                         description=f"'{unsupported}' is not supported and was ignored"))
 
         pump = asyncio.create_task(self._pump())
+        drain: Optional[asyncio.Task] = None
         try:
             await self._receive()
-            await pump  # after CloseStream: remaining events, then the server closes the socket
+            # After CloseStream: the pump sends the remaining events and closes the socket. Keep
+            # reading meanwhile, so a client that leaves early is noticed (and its unprocessed audio
+            # dropped) and ping/pong keeps flowing while a backlog is finished.
+            drain = asyncio.create_task(self._drain())
+            await asyncio.wait({pump, drain}, return_when=asyncio.FIRST_COMPLETED)
+            if not pump.done():
+                drain.result()  # raises WebSocketDisconnect -> cancel below
+            pump.result()
         except Exception as e:  # noqa: BLE001 - client gone (disconnect / failed send): free the stream
             if not isinstance(e, WebSocketDisconnect):
                 log.info("listen %s ended: %s: %s", self.request_id, type(e).__name__, e)
             self.session.cancel()
             pump.cancel()
+        finally:
+            if drain is not None:
+                drain.cancel()
+
+    async def _drain(self) -> None:
+        """Read and discard client frames after CloseStream until the client disconnects."""
+        while True:
+            msg = await self.ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect()
 
     async def _receive(self) -> None:
         while True:

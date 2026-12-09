@@ -136,3 +136,51 @@ def test_not_ready_without_models(monkeypatch):
     monkeypatch.setattr(appmod.state, "scheduler", None)
     with TestClient(appmod.app) as c, c.websocket_connect("/v2/listen") as ws:
         assert json.loads(ws.receive_text())["code"] == "NOT_READY"
+
+
+@pytest.fixture
+def slow(monkeypatch):
+    """An engine that takes 50 ms per 160 ms step, so a backlog builds up."""
+    eng = FakeEngine(special_tokens=True, step_delay=0.05)
+    sch = Scheduler(eng, max_streams=2, max_backlog_seconds=60, idle_wait=0.005)
+    sch.start()
+    monkeypatch.setattr(appmod.state, "engine", eng)
+    monkeypatch.setattr(appmod.state, "scheduler", sch)
+    with TestClient(appmod.app) as c:
+        yield c, eng, sch
+    sch.stop()
+
+
+def test_disconnect_after_close_stream_cancels_backlog(slow):
+    import time
+
+    client, eng, sch = slow
+    with client.websocket_connect("/v2/listen") as ws:
+        ws.receive_text()  # Connected
+        ws.send_bytes(audio_for([5] * 100))  # 100 steps = 5 s of work
+        ws.send_text(json.dumps({"type": "CloseStream"}))
+        time.sleep(0.2)
+    # client gone: the stream must be dropped well before its 5 s backlog is done
+    deadline = time.time() + 1.0
+    while sch.stats.active_streams and time.time() < deadline:
+        time.sleep(0.02)
+    assert sch.stats.active_streams == 0
+    assert len(eng.log) < 50
+
+
+def test_audio_after_close_stream_is_ignored(slow):
+    client, eng, sch = slow
+    msgs = []
+    with client.websocket_connect("/v2/listen") as ws:
+        msgs.append(json.loads(ws.receive_text()))
+        ws.send_bytes(audio_for([5, 6]))
+        ws.send_text(json.dumps({"type": "CloseStream"}))
+        for _ in range(5):
+            ws.send_bytes(audio_for([7]))  # late packets, as a browser may still send
+        while True:
+            try:
+                msgs.append(json.loads(ws.receive_text()))
+            except Exception:
+                break
+    assert turns(msgs)[-1] == ("EndOfTurn", "W5 w6", "end_of_stream")
+    assert 7 not in [t for _, t in eng.log]

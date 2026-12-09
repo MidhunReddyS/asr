@@ -93,9 +93,12 @@ async function start() {
 }
 
 function stop() {
+  // Stop capturing first: a stopped track still feeds silence into the worklet, which would
+  // keep sending audio after CloseStream.
+  if (node) { node.port.onmessage = null; node.disconnect(); }
+  if (stream) stream.getTracks().forEach((t) => t.stop());
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "CloseStream" }));
   setStatus("Finishing…");
-  if (stream) stream.getTracks().forEach((t) => t.stop());
   $("stop").disabled = true;
 }
 
