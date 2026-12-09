@@ -106,34 +106,77 @@ class NemoStreamingSTT:
                   for t, p, f in zip(o.tokens, o.token_probs, o.token_frames) if t not in self._special]
         return SttUpdate(start=o.frame_start * fs, end=(o.frame_start + o.n_frames) * fs, pieces=pieces, eou=eou)
 
-    def finalize(self, states: Sequence[NemoState]) -> list[Result]:
+    def finalize(self, states: Sequence[NemoState],
+                 until: Optional[Sequence[Optional[float]]] = None) -> list[Result]:
         """Flush like the end of input (the encoder emits its held-back outputs and the decoder its
-        pending words), then start the model afresh at the same audio position for the next turn.
-        The live featurizer keeps going; the flush uses its held-back last frames from a copy."""
-        results: list[Result] = []
-        for s in states:
-            try:
-                run = s.run
-                start = run.frames_out * self.frame_seconds
+        pending words) for the audio up to `until` (per stream; None = all received), then start
+        the model afresh there for the next turn. Audio received after `until` is not part of
+        this turn: it goes to the fresh model (with a short pause the next sentence may already
+        have started). The live featurizer keeps going; the flush computes its held-back last
+        frames from a copy. All streams are flushed together, batched."""
+        fs = self.frame_seconds
+        hop = self.featurizer.hop
+        until = list(until) if until is not None else [None] * len(states)
+        starts = [s.run.frames_out * fs for s in states]
+        restart_at: list[int] = []  # feature frame where each fresh model starts
+        keeps: list = []  # frames after the cut, already computed: they go to the fresh model
+        need_tail: list = []
+        for s, u in zip(states, until):
+            run, nf = s.run, s.feat.next_frame
+            ps = nf - run.pending.shape[1]  # feature frame index of pending[0]
+            cut = None if u is None or s.input_closed else int(round(u * self.model_info.sample_rate / hop))
+            if cut is not None and cut < nf:
+                cut = max(cut, ps + (1 if run.pending.shape[1] else 0))  # frames before ps are encoded
+                keeps.append(run.pending[:, cut - ps:])
+                run.pending = run.pending[:, :cut - ps]
+                restart_at.append(cut)
+            else:
+                keeps.append(None)
+                restart_at.append(nf)
                 if not s.input_closed:
-                    tail = self.featurizer.finish(dataclasses.replace(s.feat))  # copy: the live state goes on
-                    self.runner.add_frames(run, tail)
-                pieces, eou = [], False
-                while run.pending.shape[1] > 0:
-                    (o,) = self.runner.step([run], True)
-                    if isinstance(o, Exception):
-                        raise o
-                    up = self._update(o)
-                    pieces += up.pieces
-                    eou |= up.eou
-                end = max(start, run.frames_out * self.frame_seconds)
-                # Start afresh where the live featurizer continues (its next frame), same time base.
-                self.runner.reset_decoder(run)
-                run.pre_cache, run.step = None, 0
-                run.frames_out = s.feat.next_frame // self.model_info.subsampling_factor
-                results.append(SttUpdate(start=start, end=end, pieces=pieces, eou=eou, final=True))
-            except Exception as e:  # noqa: BLE001 - this stream only
-                results.append(e)
+                    feat = dataclasses.replace(s.feat)  # copy: the live state goes on
+                    if cut is not None:  # end the copy's audio at the cut
+                        n = int(round(u * self.model_info.sample_rate))
+                        if n < feat.total_samples:
+                            feat.audio = feat.audio[: max(0, n - feat.audio_start)]
+                            feat.total_samples = n
+                    need_tail.append((s, feat))
+        if need_tail:
+            tails = self.featurizer.finish_many([f for _, f in need_tail])
+            for (s, _), tail in zip(need_tail, tails):
+                self.runner.add_frames(s.run, tail)
+        pieces: list[list[Piece]] = [[] for _ in states]
+        eous = [False] * len(states)
+        errors: list[Optional[Exception]] = [None] * len(states)
+        while True:
+            todo = [i for i, s in enumerate(states) if errors[i] is None and s.run.pending.shape[1] > 0]
+            if not todo:
+                break
+            outs = self.runner.step([states[i].run for i in todo], True)
+            for i, o in zip(todo, outs):
+                if isinstance(o, Exception):
+                    errors[i] = o
+                    continue
+                up = self._update(o)
+                pieces[i] += up.pieces
+                eous[i] |= up.eou
+        results: list[Result] = []
+        for i, s in enumerate(states):
+            if errors[i] is not None:
+                results.append(errors[i])
+                continue
+            run = s.run
+            end = max(starts[i], run.frames_out * fs)
+            # Start afresh where the live featurizer continues (its next frame), same time base.
+            # Restart in steady state (zero history, as NeMo pads a short pre-encode cache), not
+            # with a "first chunk": that step can't share the batch or the CUDA graph with the other
+            # streams, so every turn end would add a slower extra step to a round.
+            self.runner.restart(run)
+            if keeps[i] is not None:
+                self.runner.add_frames(run, keeps[i])
+            # The zero frames fall in the part the encoder drops: its outputs start at restart_at.
+            run.frames_out = restart_at[i] // self.model_info.subsampling_factor
+            results.append(SttUpdate(start=starts[i], end=end, pieces=pieces[i], eou=eous[i], final=True))
         return results
 
     def warm_up(self, max_batch: int) -> None:

@@ -91,8 +91,13 @@ class StreamingFeaturizer:
 
     def finish(self, st: FeatureState) -> torch.Tensor:
         """End of stream: return the remaining frames (right edge zero-padded, as offline)."""
-        st.finished = True
-        return self._emit_many([st])[0]
+        return self.finish_many([st])[0]
+
+    def finish_many(self, sts: list[FeatureState]) -> list[torch.Tensor]:
+        """finish() for several streams, batched."""
+        for st in sts:
+            st.finished = True
+        return self._emit_many(sts)
 
     def _window(self, st: FeatureState, a: int, b: int) -> np.ndarray:
         """Audio needed for frames [a, b) plus a margin on the left; zeros where we have none."""

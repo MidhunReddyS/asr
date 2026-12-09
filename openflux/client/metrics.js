@@ -5,13 +5,14 @@
 //                     (160 ms chunking + queueing + GPU + network: how far behind the server is)
 //   word lag        = audio sent so far − end time of a newly shown last word
 //                     (how late a word appears after it was spoken)
-//   end-of-turn     = audio sent so far − end of the turn's last word, on EndOfTurn
-//                     (includes the hold time chosen by eot_threshold)
+//   end-of-turn     = audio sent so far − where your voice last stopped, on EndOfTurn: what you
+//                     wait. Voice = mic level 15 dB over the background noise (tracked here), and
+//                     above -50 dBFS. (Not from the words' time stamps: the model emits words late.)
 // Server (GET /stats about once a second): round time, GPU busy share, streams, memory.
 const Metrics = (() => {
   const $ = (id) => document.getElementById(id);
   const HISTORY_S = 120; // chart window
-  const conn = { sentSamples: 0, rate: 16000, lastWordEnd: null, proc: [], word: [], eot: [] };
+  const conn = { sentSamples: 0, rate: 16000, lastWordEnd: null, proc: [], word: [], eot: [], floor: null, voiceEnd: null };
   const series = { round: [], lag: [] }; // [{t (ms since page load), v (ms)}]
   let budgetMs = 160;
 
@@ -33,13 +34,19 @@ const Metrics = (() => {
 
   // ---- this connection --------------------------------------------------------------------
   function reset(rate) {
-    Object.assign(conn, { sentSamples: 0, rate, lastWordEnd: null, proc: [], word: [], eot: [] });
+    Object.assign(conn, { sentSamples: 0, rate, lastWordEnd: null, proc: [], word: [], eot: [], floor: null, voiceEnd: null });
     series.lag = [];
     renderConn();
     drawAll();
   }
 
-  function onSent(samples) { conn.sentSamples += samples; }
+  function onSent(samples, rms) {
+    conn.sentSamples += samples;
+    if (rms == null) return;
+    // background noise: follow it down at once, up slowly (~1 dB/s), so speech doesn't raise it
+    conn.floor = conn.floor == null ? rms : Math.min(rms, conn.floor * 1.0025);
+    if (rms > Math.max(conn.floor * 5.6, 0.00316)) conn.voiceEnd = sentSec();
+  }
 
   function onEvent(m) {
     if (m.type !== "TurnInfo") return;
@@ -52,7 +59,8 @@ const Metrics = (() => {
       conn.word.push(1000 * (sent - last.end));
       conn.lastWordEnd = last.end;
     }
-    if (m.event === "EndOfTurn" && last) conn.eot.push({ ms: 1000 * (sent - last.end), trigger: m.trigger });
+    if (m.event === "EndOfTurn" && conn.voiceEnd != null)
+      conn.eot.push({ ms: 1000 * (sent - conn.voiceEnd), trigger: m.trigger });
     if (m.event === "EndOfTurn") conn.lastWordEnd = null;
     conn.proc = recent(conn.proc);
     conn.word = recent(conn.word);
@@ -70,7 +78,7 @@ const Metrics = (() => {
     $("m-eot").textContent = last ? ms(last.ms) : "–";
     $("m-eot-sub").textContent = last
       ? `${last.trigger} · mean ${ms(e.reduce((a, x) => a + x.ms, 0) / e.length)} over ${e.length}`
-      : "after the last word";
+      : "after your voice stops";
     $("m-sent").textContent = `${sentSec().toFixed(1)} s`;
   }
 

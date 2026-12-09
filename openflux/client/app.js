@@ -90,7 +90,7 @@ async function start() {
     setBar("level-bar", data.peak * 1.5);
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(data.pcm);
-      Metrics.onSent(data.pcm.byteLength / 2);
+      Metrics.onSent(data.pcm.byteLength / 2, data.rms);
     }
   };
   $("stop").disabled = false;

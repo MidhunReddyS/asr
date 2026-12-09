@@ -179,6 +179,22 @@ class ModelRunner:
         )
         st.dec = None
 
+    def restart(self, st: ModelStreamState) -> int:
+        """Fresh encoder + decoder context, continuing with normal steps: a zero pre-encode cache
+        and (shift - first_chunk) zero frames in front of the new audio, so the next step is ready
+        after first_chunk real frames, exactly as for a new stream (no extra wait), while it has
+        the steady-state shape (batched with the other streams, CUDA graph). Returns the number
+        of zero frames put in front."""
+        self.reset_decoder(st)
+        if not self.shape.pre_cache:
+            st.pending, st.pre_cache, st.step = st.pending[:, :0], None, 0
+            return 0
+        pad = max(0, self.shape.shift - self.shape.first_chunk)
+        st.pending = torch.zeros(self.n_feat, pad, device=self.device)
+        st.pre_cache = torch.zeros(self.n_feat, self.shape.pre_cache, device=self.device)
+        st.step = 1
+        return pad
+
     def add_frames(self, st: ModelStreamState, frames: torch.Tensor) -> None:
         if frames.shape[1]:
             st.pending = torch.cat([st.pending, frames.to(self.device)], dim=1)
@@ -201,6 +217,7 @@ class ModelRunner:
         finals = [bool(final)] * len(states) if isinstance(final, bool) else [bool(f) for f in final]
         outs: list[Optional[StepOutput]] = [None] * len(states)
         groups: dict[tuple, list[int]] = {}
+        takes = [0] * len(states)
         for i, (st, fin) in enumerate(zip(states, finals)):
             need, avail = self.frames_needed(st), st.pending.shape[1]
             take = min(need, avail) if fin else need
@@ -208,10 +225,14 @@ class ModelRunner:
                 outs[i] = StepOutput([], [], [], st.frames_out, 0)
                 continue
             first = st.step == 0 or st.pre_cache is None
-            # Same key -> same input length and encoder arguments -> one batch.
-            groups.setdefault((first, take, fin), []).append(i)
-        for (first, take, fin), idx in groups.items():
-            for i, out in zip(idx, self._step_group([states[i] for i in idx], first, take, fin)):
+            # Same key -> same encoder arguments -> one batch. Normal steps have the same length
+            # anyway; short final chunks (ends of input, flushes) differ and are zero-padded to the
+            # longest, each with its own length (the encoder masks the padding).
+            groups.setdefault((first, None if fin else take, fin), []).append(i)
+            takes[i] = take
+        for (first, _, fin), idx in groups.items():
+            sts = [states[i] for i in idx]
+            for i, out in zip(idx, self._step_group(sts, first, [takes[i] for i in idx], fin)):
                 outs[i] = out
         return outs  # type: ignore[return-value]
 
@@ -229,9 +250,10 @@ class ModelRunner:
             return contextlib.nullcontext()
         return torch.autocast(device_type=torch.device(self.device).type, dtype=dtype)
 
-    def _step_group(self, sts: list[ModelStreamState], first: bool, take: int, final: bool) -> list[StepOutput]:
+    def _step_group(self, sts: list[ModelStreamState], first: bool, takes: list[int],
+                    final: bool) -> list[StepOutput]:
         xs = []
-        for st in sts:
+        for st, take in zip(sts, takes):
             chunk = st.pending[:, :take]
             st.pending = st.pending[:, take:]
             if first:
@@ -242,20 +264,23 @@ class ModelRunner:
                 pad = pre.new_zeros(pre.shape[0], self.shape.pre_cache - pre.shape[1])
                 pre = torch.cat([pad, pre], dim=1)
             xs.append(torch.cat([pre, chunk], dim=1))
-        x = torch.stack(xs)  # [B, n_feat, T]
+        lens = [x.shape[1] for x in xs]
+        longest = max(lens)
+        x = torch.stack([torch.nn.functional.pad(x, (0, longest - x.shape[1])) for x in xs])  # [B, n_feat, T]
         b = len(sts)
         # caches: [layers, B, ...] for the two tensors, [B] for the lengths
         c1 = torch.cat([st.cache_last_channel for st in sts], dim=1)
         c2 = torch.cat([st.cache_last_time for st in sts], dim=1)
         c3 = torch.cat([st.cache_last_channel_len for st in sts], dim=0)
         graph = None if first or final else self._graph_for(b, x.shape[2])
+        lengths = torch.tensor(lens, dtype=torch.long, device=self.device)
         with self._autocast():
             if graph is not None:
                 enc, enc_len, c1, c2, c3 = graph.run(x, c1, c2, c3)
             else:
                 enc, enc_len, c1, c2, c3 = self.model.encoder.cache_aware_stream_step(
                     processed_signal=x,
-                    processed_signal_length=torch.full((b,), x.shape[2], dtype=torch.long, device=self.device),
+                    processed_signal_length=lengths,
                     cache_last_channel=c1, cache_last_time=c2, cache_last_channel_len=c3,
                     keep_all_outputs=final,
                     drop_extra_pre_encoded=0 if first else self.shape.drop_extra,

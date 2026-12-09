@@ -128,3 +128,43 @@ def test_cuda_graph_encoders_match_eager(engine):
                 got[k] += _texts([t])
     for g in got:
         assert g == eager
+
+
+def test_batched_finalize_matches_one_at_a_time(engine):
+    """Flushing several streams together gives each the same words as flushing it alone."""
+    audio = _audio("three_turns.wav")
+    cuts = [2.0, 2.56, 3.12, 3.33]  # different points in a step: different remaining chunk lengths
+
+    def fed(cut):
+        st = engine.new_stream()
+        n = int(cut * engine.sample_rate)
+        for i in range(0, n, 320):
+            st.feed(audio[i: min(i + 320, n)])
+        return st
+
+    solo = [engine.finalize_streams([fed(c)])[0] for c in cuts]
+    batch = engine.finalize_streams([fed(c) for c in cuts])
+    for a, b in zip(solo, batch):
+        assert [p.text for p in a.stt.pieces] == [p.text for p in b.stt.pieces]
+        assert a.stt.final and b.stt.final and (a.stt.start, a.stt.end) == (b.stt.start, b.stt.end)
+
+
+def test_finalize_stops_at_the_cut_and_keeps_the_next_sentence(engine):
+    """With a short pause the next sentence may already be in when the flush runs: it must not be
+    flushed into this turn, nor lost; it goes to the fresh model (live mic bug: "Hello, I. I would")."""
+    audio = _audio("two_turns.wav")
+    st = engine.new_stream()
+    cut = 0.80  # "Hello" ends at 0.52 s, "I" starts at 0.88 s (a 0.34 s pause)
+    n = int(1.6 * engine.sample_rate)  # the flush runs late: "I would" has started
+    c = int(cut * engine.sample_rate)
+    turn = []
+    for i in range(0, c, 320):  # steps run while the pause goes on ...
+        turn += [p for t in st.feed(audio[i: min(i + 320, c)]) for p in t.stt.pieces]
+    st.ingest(audio[c:n])  # ... then audio arrives before the flush runs: "I would" has started
+    (flush,) = engine.finalize_streams([st], [cut])
+    assert pieces_text(turn + flush.stt.pieces) == "Hello."
+    rest = []
+    for i in range(n, len(audio), 320):
+        rest += [p for t in st.feed(audio[i: i + 320]) for p in t.stt.pieces]
+    rest += [p for t in st.finish() for p in t.stt.pieces]
+    assert pieces_text(rest).startswith("I would like to book a table")

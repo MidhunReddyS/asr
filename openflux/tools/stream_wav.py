@@ -54,7 +54,7 @@ def main() -> None:
         for at, kind, x in sorted(rows, key=lambda r: (r[0], -r[1])):
             if kind == 0:
                 last = x.words[-1].end if x.words else at
-                lag = f"  (+{at - last:.2f}s after last word)" if x.event == "EndOfTurn" else ""
+                lag = f"  (+{at - last:.2f}s after speech stops)" if x.event == "EndOfTurn" else ""
                 print(f"  {at:6.2f}s {x.event:15s} conf={x.end_of_turn_confidence:.2f} {x.trigger or '':13s} "
                       f"{x.transcript!r}{lag}")
             elif kind == 1:

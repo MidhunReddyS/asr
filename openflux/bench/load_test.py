@@ -11,8 +11,9 @@ measures from its own clock:
                    The model labels its 80 ms output frames up to 60 ms past the audio that
                    produced them, so the true delay is about 60 ms more (it can read negative).
   word lag         audio sent so far − end time of each new last word in a transcript
-  end of turn      audio sent so far − end of the turn's last word, on EndOfTurn
-                   (includes the hold time of eot_threshold; trigger "model" only)
+  end of turn      audio sent so far − where the speech actually stopped (last 20 ms frame
+                   above -40 dBFS), on every EndOfTurn: what the user waits. (Not from the
+                   words' time stamps: words flushed at the end of a turn are stamped late.)
 
 The server's /stats is polled once a second for round time, the share of time spent in
 rounds ("busy": not how full the server is, since it steps whoever is ready back to back),
@@ -74,6 +75,14 @@ def speech_track(seconds: float, seed: int) -> np.ndarray:
     return np.concatenate(out)[: int(seconds * SR)]
 
 
+def speech_frames(audio: np.ndarray) -> np.ndarray:
+    """End time (s) of each 20 ms frame with speech in it (RMS above -40 dBFS)."""
+    n = len(audio) // PACKET
+    fr = audio[: n * PACKET].astype(np.float32).reshape(n, PACKET) / 32768
+    loud = np.sqrt((fr ** 2).mean(axis=1)) > 10 ** (-40 / 20)
+    return (np.nonzero(loud)[0] + 1) * PACKET / SR
+
+
 def pct(xs, q):
     return float(np.percentile(xs, q)) if xs else float("nan")
 
@@ -82,6 +91,7 @@ async def client(url: str, audio: np.ndarray, start_delay: float, eot_threshold:
     await asyncio.sleep(start_delay)
     res = {"proc": [], "word": [], "eot": [], "errors": [], "events": 0, "turns": 0}
     sent = 0
+    speech = speech_frames(audio)
     q = f"{url}/v2/listen?encoding=linear16&sample_rate={SR}&eot_threshold={eot_threshold}"
     try:
         async with websockets.connect(q, max_size=None, open_timeout=20) as ws:
@@ -115,8 +125,9 @@ async def client(url: str, audio: np.ndarray, start_delay: float, eot_threshold:
                     res["word"].append(1000 * (now_audio - last_end))
                 if m["event"] == "EndOfTurn":
                     res["turns"] += 1
-                    if words and m.get("trigger") == "model":
-                        res["eot"].append(1000 * (now_audio - words[-1]["end"]))
+                    k = np.searchsorted(speech, now_audio, side="right")
+                    if k:
+                        res["eot"].append(1000 * (now_audio - speech[k - 1]))
                     last_end = None
             await sender
     except Exception as e:  # noqa: BLE001 - report, don't crash the whole run

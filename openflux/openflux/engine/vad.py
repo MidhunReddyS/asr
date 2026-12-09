@@ -63,6 +63,18 @@ class VadState:
         c = self._change_at(t)
         return c[0] if c is not None and not c[1] else None
 
+    def first_pause_after(self, t: Optional[float], min_len: float) -> Optional[float]:
+        """Start of the first pause (after speech) that starts after t and lasted at least
+        `min_len`, ended or still going; None if there is none yet."""
+        ch = list(self.changes)
+        for k, (at, speaking) in enumerate(ch):
+            if speaking or (t is not None and at <= t + 1e-9):
+                continue
+            end = ch[k + 1][0] if k + 1 < len(ch) else self.processed_s
+            if end - at >= min_len - 1e-9:
+                return at
+        return None
+
     def first_speech_after(self, t: float) -> Optional[float]:
         """Start of the first speech segment that starts at or after t (None if none is kept)."""
         for c in self.changes:

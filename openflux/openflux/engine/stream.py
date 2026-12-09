@@ -49,6 +49,13 @@ class TurnSignal:
 class TurnSignalConfig:
     stop_s: float = 0.2  # VAD silence before Smart Turn runs (Pipecat's recommended stop_secs)
     pre_speech_s: float = 0.5  # audio kept before the turn's first speech
+    # Smart Turn unsure (P in [recheck_above, recheck_below))? Ask once more when the pause has
+    # lasted `recheck_s`: with more trailing silence it is usually decisive, so the slow silence
+    # fallback isn't needed. Not after a clear "incomplete": more silence alone pushes Smart Turn
+    # toward "complete" (a mid-sentence hesitation went from 0.03 to 0.84), which would cut it.
+    recheck_above: float = 0.3
+    recheck_below: float = 0.8
+    recheck_s: float = 0.6
 
 
 class Engine:
@@ -89,6 +96,7 @@ class Engine:
             self.vad.process([s.vad for s in streams], pcms)
         for s, p in zip(streams, pcms):
             s._keep_audio(p)
+            s._maybe_run_smart_turn()  # as soon as a pause is long enough (every packet)
 
     def step_streams(self, streams: list["Stream"]) -> list[Union[Tick, Exception]]:
         """One STT step for every stream (each must be ready()). Returns a Tick per stream, or an
@@ -108,9 +116,11 @@ class Engine:
     def can_finalize(self) -> bool:
         return hasattr(self.stt, "finalize")
 
-    def finalize_streams(self, streams: list["Stream"]) -> list[Union[Tick, Exception]]:
-        """Flush each stream's pending text now (the turn is ending); see StreamingSTT.finalize."""
-        ups = self.stt.finalize([s.stt for s in streams])
+    def finalize_streams(self, streams: list["Stream"],
+                         until: Optional[list[Optional[float]]] = None) -> list[Union[Tick, Exception]]:
+        """Flush each stream's text for its audio up to `until` (the turn is ending); see
+        StreamingSTT.finalize."""
+        ups = self.stt.finalize([s.stt for s in streams], until)
         return [up if isinstance(up, Exception) else
                 Tick(stt=up, vad_silence_s=s.vad.silence_at(up.end) if s.vad is not None else 0.0)
                 for s, up in zip(streams, ups)]
@@ -135,6 +145,7 @@ class Stream:
         self._turn_from = 0.0  # audio after this belongs to the current turn (set by end_turn)
         self._future: Optional[Future] = None
         self._future_meta: Optional[tuple[float, float]] = None  # (pause_start, audio_end)
+        self._recheck: Optional[float] = None  # pause_start to ask Smart Turn about once more
 
     # ---- scheduler API -------------------------------------------------------------------------
     def ingest(self, pcm: np.ndarray) -> None:
@@ -188,17 +199,32 @@ class Stream:
             self.audio = self.audio[-keep:]
 
     def _maybe_run_smart_turn(self) -> None:
-        """Ask Smart Turn about the current pause once it is `stop_s` long (once per pause)."""
+        """Ask Smart Turn about each pause once it has lasted `stop_s` (once per pause, in order,
+        one at a time). A pause that already ended counts too: with audio arriving in bursts the
+        speaker may have resumed before we looked; the TurnManager decides in STT time whether
+        the verdict still applies, so the outcome doesn't depend on load."""
         e, v = self.e, self.vad
-        if e.smart_turn is None or v is None:
+        if e.smart_turn is None or v is None or self._future is not None:
             return
-        now = v.processed_s
-        pause = v.pause_start_at(now)
-        if pause is None or pause == self._pause_judged or v.silence_at(now) < e.turn_cfg.stop_s:
+        cfg = e.turn_cfg
+        pause = v.first_pause_after(self._pause_judged, cfg.stop_s)
+        if pause is not None:
+            self._pause_judged, self._recheck = pause, None
+            self._submit(pause, pause + cfg.stop_s)
             return
-        self._pause_judged = pause
+        r = self._recheck
+        if r is None:
+            return
+        if v.first_pause_after(r - 1e-6, cfg.recheck_s) == r:  # this pause lasted recheck_s
+            self._recheck = None
+            self._submit(r, r + cfg.recheck_s)
+        elif v.pause_start_at(v.processed_s) != r:
+            self._recheck = None  # it ended sooner: the speaker went on
+
+    def _submit(self, pause: float, until: float) -> None:
+        e, v = self.e, self.vad
         sr = e.sample_rate
-        end = int(round((pause + e.turn_cfg.stop_s) * sr))
+        end = int(round(until * sr))
         # The whole turn so far (it may span hesitation pauses), at most 8 s, with a little lead-in.
         speech = v.first_speech_after(self._turn_from)
         turn_start = (speech if speech is not None else self._turn_from) - e.turn_cfg.pre_speech_s
@@ -220,7 +246,7 @@ class Stream:
         except Exception as e:  # noqa: BLE001 - no verdict for this pause; fallbacks still apply
             log.warning("Smart Turn failed: %s: %s", type(e).__name__, e)
             return None
-        v = self.vad
-        if v is not None and v.pause_start_at(v.processed_s) != pause:
-            return None  # speech resumed while it ran: the verdict is stale
+        cfg = self.e.turn_cfg
+        if cfg.recheck_above <= p < cfg.recheck_below and audio_end < pause + cfg.recheck_s - 1e-6:
+            self._recheck = pause
         return TurnSignal(p_complete=p, pause_start=pause, audio_end=audio_end)

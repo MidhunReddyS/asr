@@ -278,3 +278,28 @@ def test_finalize_that_never_comes_falls_back_to_settle():
     assert "EndOfTurn" not in f.names()
     f.tick()  # 0.48 s without the flush: decide on what we have
     assert f.events[-1].event == "EndOfTurn" and f.events[-1].transcript == "Hi"
+
+
+def test_words_emitted_during_a_pause_are_stamped_at_the_pause_start():
+    """The STT emits words late (and finalize at the flush): words[].end must be where the speech
+    stopped, not when the text came out, or every latency measured from it reads ~0."""
+    tm = TurnManager(TurnParams(eot_threshold=0.7), CONF)
+    tm.on_tick(TickIn(0.0, 0.16, [piece("▁to", 0.08)], vad_silence_s=0.0))
+    # speech stopped at 0.40; "chennai" only comes out at 0.88, during the pause
+    tm.on_tick(TickIn(0.72, 0.88, [piece("▁chen", 0.80), piece("nai", 0.80)], vad_silence_s=0.48))
+    ev = tm.finish()
+    words = ev[-1].words
+    assert words[-1].word == "chennai" and abs(words[-1].end - 0.40) < 1e-6
+    assert words[0].end <= words[-1].end  # times stay in order
+
+
+def test_finalize_is_cut_at_the_judged_part_of_the_pause():
+    import dataclasses
+
+    f = Feed(eot_threshold=0.7)
+    f.tm.cfg = dataclasses.replace(CONF, finalize=True)
+    f.tick("▁hello")
+    f.tick(n=3)  # 0.48 s of pause
+    f.smart_turn(0.97)
+    assert f.tm.take_finalize_request()
+    assert abs(f.tm.finalize_until - f.t) < 1e-6  # all the silence heard so far, nothing later

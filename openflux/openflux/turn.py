@@ -21,6 +21,7 @@ conversations is Phase 7.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -110,6 +111,7 @@ class TurnManager:
         self.state = State.IDLE
         self.turn_index = 0
         self.finalize_requested = False  # caller: ask the engine to flush the STT (take_finalize_request)
+        self.finalize_until: Optional[float] = None  # ... for the audio up to here (None: all of it)
         self.now = 0.0  # audio time processed by the STT so far
         self.silence = 0.0  # VAD silence at `now`
         self._reset_turn()
@@ -132,7 +134,7 @@ class TurnManager:
     def on_tick(self, t: TickIn) -> list[TurnEventOut]:
         self.now = t.end
         self.silence = t.vad_silence_s
-        new = self._add_pieces(t.pieces)
+        new = self._add_pieces(self._time_pieces(t))
         words = [p for p in new if not p.punct]
         if t.final:
             self._finalized, self._finalize_at = True, None
@@ -256,6 +258,10 @@ class TurnManager:
             if self._finalize_at is None:
                 self._finalize_at = self.now
                 self.finalize_requested = True
+                # This turn's audio ends in the pause, at `now`: the VAD heard silence up to here
+                # (and a Smart Turn verdict only counts once the STT got past the audio it judged).
+                # Audio that arrives before the flush runs may already be the next sentence.
+                self.finalize_until = round(self.now, 3) if self.silence > 0 else None
             if self.now - self._finalize_at < self.cfg.finalize_wait_s - 1e-9:
                 return []  # the flush comes as the next tick
         settled = (self._finalized or self.t_last_text is None
@@ -272,6 +278,18 @@ class TurnManager:
         if allow_update and self.now - self.t_last_msg >= self.cfg.update_interval_s - 1e-9:
             return [self._event("Update")]
         return []
+
+    def _time_pieces(self, t: TickIn) -> list[Piece]:
+        """A piece's time is when the STT emitted it: on mic speech up to ~0.8 s after it was said,
+        and at the flush for finalized words. Text that comes out while the VAD hears a pause was
+        spoken before that pause: stamp it no later than the pause start, so words[].end (and
+        every latency measured from it) is where the speech stopped, not where the text came."""
+        if t.vad_silence_s <= 0 or not t.pieces:
+            return t.pieces
+        latest = t.end - t.vad_silence_s - self.cfg.word_tail_s  # word end = time + word_tail_s
+        floor = self.turn.pieces[-1].time if self.turn.pieces else float("-inf")
+        cap = max(latest, floor)
+        return [p if p.time <= cap else dataclasses.replace(p, time=round(cap, 3)) for p in t.pieces]
 
     def _add_pieces(self, pieces: list[Piece]) -> list[Piece]:
         added = []

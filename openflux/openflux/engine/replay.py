@@ -43,7 +43,7 @@ def replay(engine, audio: np.ndarray, packet_s: float = 0.02, params: Optional[T
             if e.event == "EndOfTurn":
                 engine.end_turn(s, e.audio_window_end)  # as the /v2/listen handler does
         if tm.take_finalize_request():  # flush the STT now (live: in the next scheduler round)
-            (tick,) = engine.finalize_streams([s])
+            (tick,) = engine.finalize_streams([s], [tm.finalize_until])
             if isinstance(tick, Exception):
                 raise tick
             out.ticks.append(tick)

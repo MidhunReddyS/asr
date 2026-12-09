@@ -50,10 +50,10 @@ class Session:
             self.closed = True
             self.scheduler.close_input(self.id)
 
-    def finalize(self) -> None:
+    def finalize(self, until: Optional[float] = None) -> None:
         """The turn is about to end: ask for the STT's pending text now (comes as a final tick)."""
         if not self.closed:
-            self.scheduler.finalize(self.id)
+            self.scheduler.finalize(self.id, until)
 
     def end_turn(self, at: float) -> None:
         """A turn ended at audio time `at` (turn detection uses only later audio for the next one)."""

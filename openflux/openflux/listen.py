@@ -98,7 +98,7 @@ class ListenConnection:
 
     async def send_turn_events(self, events: list[TurnEventOut]) -> None:
         if self.tm is not None and self.tm.take_finalize_request() and self.session is not None:
-            self.session.finalize()
+            self.session.finalize(self.tm.finalize_until)
         for e in events:
             if e.event == "EndOfTurn" and self.session is not None:
                 self.session.end_turn(e.audio_window_end)  # Smart Turn judges only the next turn's audio

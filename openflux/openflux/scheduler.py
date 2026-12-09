@@ -76,6 +76,7 @@ class _Slot:
     close_requested: bool = False
     cancelled: bool = False
     finalize_requested: bool = False  # flush this stream's pending text (its turn is ending)
+    finalize_until: Optional[float] = None  # ... for its audio up to here
 
 
 def _pct(xs: list[float], q: float) -> float:
@@ -319,11 +320,12 @@ class Scheduler:
                 self._wake.clear()
         log.info("scheduler stopped")
 
-    def finalize(self, stream_id: int) -> None:
+    def finalize(self, stream_id: int, until: Optional[float] = None) -> None:
         """Ask for this stream's pending text now (any thread); it comes as a TickEvent whose
         tick.stt.final is True. Ignored if the engine cannot do it."""
         slot = self._slots.get(stream_id)
         if slot is not None and hasattr(self.engine, "finalize_streams"):
+            slot.finalize_until = until
             slot.finalize_requested = True
             self._wake.set()
 
@@ -334,7 +336,7 @@ class Scheduler:
         for s in todo:
             s.finalize_requested = False
         try:
-            results = self.engine.finalize_streams([s.stream for s in todo])
+            results = self.engine.finalize_streams([s.stream for s in todo], [s.finalize_until for s in todo])
         except Exception as e:  # noqa: BLE001
             log.exception("finalize for %d streams failed", len(todo))
             for s in todo:
