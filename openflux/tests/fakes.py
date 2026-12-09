@@ -74,9 +74,24 @@ class FakeEngine:
         self.step_delay = step_delay
         self.fail_on = set(fail_on)
         self.log: list[tuple[int, int]] = []  # (stream id, token) in global step order
+        self.batch_sizes: list[int] = []  # size of every step_streams() call
+        self.fail_batch_on: set[int] = set()  # a token here makes the whole batched call raise
 
     def new_stream(self) -> FakeStream:
         return FakeStream(self)
+
+    def step_streams(self, streams: list[FakeStream]) -> list:
+        """Like Engine.step_streams: one result per stream, an Exception for a stream that failed."""
+        self.batch_sizes.append(len(streams))
+        if any(int(round(float(s.buf[0]) * 32768)) in self.fail_batch_on for s in streams if s.buf.size):
+            raise RuntimeError("CUDA error in the shared batch (fake)")
+        out = []
+        for s in streams:
+            try:
+                out.append(s.step())
+            except Exception as e:  # noqa: BLE001
+                out.append(e)
+        return out
 
     def detokenize(self, ids: list[int]) -> str:
         return " ".join(f"w{i}" for i in ids)

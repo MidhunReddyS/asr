@@ -149,3 +149,72 @@ def test_failing_stream_does_not_affect_others():
         assert sch.stats.errors == 1
     finally:
         sch.stop()
+
+
+# ---- Phase 4: batching ---------------------------------------------------------------------------
+def _run_clients(sch, token_lists):
+    async def client(want):
+        s = Session(sch)
+        s.send_audio(audio_for(want))
+        s.finish()
+        return await collect(s)
+
+    async def main():
+        return await asyncio.gather(*(client(w) for w in token_lists))
+
+    return asyncio.run(main())
+
+
+def test_ready_streams_are_stepped_together_in_one_batch():
+    eng = FakeEngine(step_delay=0.002)
+    sch = make(eng)
+    try:
+        wants = [[100 * i + k for k in range(1, 11)] for i in range(1, 7)]
+        results = _run_clients(sch, wants)
+        assert [r[0] for r in results] == wants and all(r[1] == [] for r in results)
+        assert max(eng.batch_sizes) == 6  # all six streams shared a batch
+        assert sch.stats.steps == 60 and sch.stats.batches < 60
+        snap = sch.stats.snapshot()
+        assert snap["steps"] == 60 and snap["recent_mean_batch_size"] > 1
+    finally:
+        sch.stop()
+
+
+def test_max_batch_splits_a_round_into_several_batches():
+    eng = FakeEngine()
+    sch = make(eng, max_batch=2)
+    try:
+        wants = [[10 * i + k for k in range(1, 6)] for i in range(1, 6)]
+        results = _run_clients(sch, wants)
+        assert [r[0] for r in results] == wants
+        assert max(eng.batch_sizes) <= 2
+    finally:
+        sch.stop()
+
+
+def test_failed_batch_call_closes_that_batch_only():
+    eng = FakeEngine()
+    eng.fail_batch_on = {666}
+    sch = make(eng, max_batch=2)
+
+    async def main():
+        a, b = Session(sch), Session(sch)
+        # 666 comes a few steps in, so a and b are stepping in lockstep (same batch) by then
+        a.send_audio(audio_for([1, 2, 3, 666, 4]))
+        b.send_audio(audio_for([5, 6, 7, 8, 9, 10]))
+        a.finish()
+        b.finish()
+        await asyncio.sleep(0.2)  # a and b fail together; c starts afterwards and is unaffected
+        c = Session(sch)
+        c.send_audio(audio_for([7, 8]))
+        c.finish()
+        return await asyncio.gather(collect(a), collect(b), collect(c))
+
+    try:
+        (ta, ea), (tb, eb), (tc, ec) = asyncio.run(main())
+        assert ea == ["INTERNAL"] and eb == ["INTERNAL"] and ta == [1, 2, 3]
+        assert tb in ([5, 6], [5, 6, 7])  # b stops where the shared batch failed
+        assert ec == [] and tc == [7, 8]
+        assert sch.stats.errors == 2 and sch.stats.active_streams == 0
+    finally:
+        sch.stop()

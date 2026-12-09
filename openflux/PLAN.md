@@ -194,13 +194,40 @@ Each phase ends with something that runs and a test that proves it.
 3. **The EOU model also fires in leading silence** (0.7 s into a stream). This is harmless: an `<EOU>` outside a turn is ignored.
 
 ### Phase 4 — Batched GPU scheduler (throughput)
-- [ ] Each tick (≈ every 80 ms, or sooner when the batch is full), take every session that has a chunk ready
-- [ ] Stack the caches along the batch dimension, run the feature extractor, encoder step and batched greedy RNNT on both models, then split the results back out
-- [ ] Mixed precision (bf16/fp16), `torch.inference_mode`, keep tensors on the GPU
-- [ ] Later option: CUDA graphs for fixed batch sizes
-- [ ] `bench/load_test.py`: N simulated real-time clients. Report p50/p95 step latency, end-of-turn latency and GPU use
+- [x] Each round, take every stream that has a step ready and step them **together** (at most `OPENFLUX_MAX_BATCH`, default 64, per batch). No fixed tick: a round starts when the previous one ends, so one stream waits for nothing, and under load the batch fills up by itself while the previous one runs. Still one step per stream per round (no starving)
+- [x] `ModelRunner.step(states)`: streams needing the same input shape (first step, steady state, short final chunk) form one batch. Caches are stacked along the batch dimension (dim 1; lengths dim 0), then **one** encoder call and **one** batched greedy RNNT decode per model. Tokens, token probabilities and the per-frame `<EOU>` log-prob are read from the batched alignment tensors in one GPU pass with one copy to the CPU
+- [x] Errors: a stream whose own output is bad gets `INTERNAL` and the rest of its batch carries on. If the shared GPU call fails, the whole batch gets `INTERNAL` (states may be half-updated)
+- [x] `/ready` reports steps, batches, mean and recent p95 batch time, mean batch size
+- [x] `bench/batch_bench.py` (`--check`: batched vs one-at-a-time parity; `--sweep`: round time per batch size, with load guards) and `bench/profile_step.py` (`--split`: synced time per stage)
+- [ ] Mixed precision: `OPENFLUX_PRECISION=bf16|fp16` (autocast, caches kept fp32) is wired in but **not yet tested** for accuracy or speed
+- [ ] Batch the feature extractor across streams (8.8 ms per round at 8 streams, one preprocessor call per stream)
+- [ ] Later option: CUDA graphs for the encoders (now most of the round)
+- [ ] `bench/load_test.py`: N simulated real-time WebSocket clients. Report p50/p95 step latency, end-of-turn latency and GPU use
+- [ ] Measure the limit above 16 streams (see the crash note below before running big sweeps)
 
 **Done when:** a documented max number of streams per GPU at p95 step time < 80 ms (real time).
+
+**Progress (2026-12-09, RTX 5070 Ti Laptop 12 GB, Docker image torch 2.8 cu128, fp32):**
+
+Round = ingest 160 ms of audio into every stream + one batched step of both models (`bench/batch_bench.py --sweep`). A stream keeps up while a round is < 160 ms.
+
+| Streams | Step p50 | Round p95 | ms per stream | × real time | GPU MB |
+|---|---|---|---|---|---|
+| 1 | 45 | 74 | 46.9 | 3.4 | 2969 |
+| 4 | 48 | 83 | 12.8 | 12.5 | 3209 |
+| 8 | 58 | 73 | 8.1 | 19.9 | 3517 |
+| 16 | 65 | 93 | 5.0 | 32.1 | 4091 |
+
+- **Correctness:** batched output = one-stream-at-a-time output on 16/16 clips with staggered starts (streams at different steps, EOU resets inside batches). Streaming still = offline on 73/73 LibriSpeech clips (5.65% WER). All 64 tests pass.
+- **Server, 16 clients:** `tools/ws_client.py --realtime --concurrency-check` with 16 clips at once over WebSockets: **every stream token-identical to its solo run**, 0 errors, 0 dropped. Server p95 batch time 85 ms.
+- The limit is above 16 streams and was not measured (the 2026-12-09 crash, below). Before batching was fixed, 16 streams took 385 ms per step (≈ 4 real-time streams).
+
+#### Phase 4 findings
+1. **NeMo's per-stream result conversion made batching useless.** `conformer_stream_step` → `batched_hyps_to_hypotheses` loops over streams in Python with several GPU syncs each and copies every frame's full scores to the CPU. RNNT decoding went from 5 ms (1 stream) to 62 ms (8 streams); the encoder only from 30 to 31 ms. We now call `encoder.cache_aware_stream_step` and the label-looping `decoding_computer` directly and read the batched tensors ourselves: decoding is 4 ms at 8 streams, and a round 82 ms instead of 235 ms.
+2. **NeMo 2.5.0 bug: wrong alignment timestamps in the CUDA-graph decoder** when continuing from a previous state. `_fix_timestamps_for_iterative_decoding` *subtracts* the previous decoded length from alignment timestamps (the plain torch path adds it). We zero `decoded_lengths` in the merged state we pass in, so timestamps stay relative to the chunk; `frames_out` counts frames. Re-check this when upgrading NeMo.
+3. **The decoder state per stream is NeMo's `LabelLoopingStateItem`** (replaces the stripped `Hypothesis`). Merge and split are NeMo's own `merge_to_batched_state` / `split_batched_state`; a `None` item (new stream, or the EOU model after a reset) starts from `<SOS>`.
+4. **Where a round goes now (8 streams, 82 ms):** ASR encoder 36 ms, EOU encoder 23 ms, features 9 ms, decoding 8 ms, result extraction 2 ms. The encoders are mostly kernel-launch overhead at these batch sizes (they barely grow with the batch), so CUDA graphs or TensorRT are the next big step, then batched features.
+5. **Heavy GPU runs crashed the dev laptop.** A sweep up to 128 streams (before finding 1 was fixed) brought the machine down: WHEA fatal hardware error + bugcheck `0x20001` HYPERVISOR_ERROR, under WSL2 GPU passthrough. It's below our code (hypervisor/driver/power), so: stop other GPU work first, start small, and use `batch_bench.py`'s guards (`--gpu-mem-fraction` caps GPU memory so it fails with OOM instead of spilling into shared memory; `--stop-ms` stops at the first too-slow batch size; `--pause` idles between sizes). Runs up to 16 streams have been fine.
 
 ### Phase 5 — Production hardening
 - [ ] API keys (hashed, from env var or file) and per-key concurrency limits
@@ -233,13 +260,14 @@ openflux/
     protocol.py        wire event models                     [P0]
     app.py             FastAPI app, /health /ready /v2/listen [P0→P3]
     session.py         per-connection session                [P2]
-    scheduler.py       GPU inference loop + batching         [P2→P4]
+    scheduler.py       GPU inference loop + batching         [P2→P4 ✓]
     turn.py            TurnManager state machine             [P3]
     audio.py           decoding, resampling, mulaw           [P3/P5]
     engine/
       features.py  model_runner.py  stream.py  models.py      [P1]
   scripts/download_models.py                                 [P0]
   tools/stream_wav.py                                        [P1]
+  bench/batch_bench.py  profile_step.py                      [P4 ✓]
   bench/load_test.py                                         [P4]
   client/  (browser demo, AudioWorklet)                      [P3]
   tests/   unit (turn, protocol, audio) + e2e (needs GPU)

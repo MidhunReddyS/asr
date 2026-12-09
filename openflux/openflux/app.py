@@ -49,12 +49,14 @@ async def _load_models() -> None:
         state.models = await asyncio.to_thread(
             load_all, settings.asr_model, settings.eou_model, settings.device, list(settings.asr_att_context)
         )
-        engine = Engine(state.models)
+        engine = Engine(state.models, precision=settings.precision)
         scheduler = Scheduler(engine, max_streams=settings.max_sessions,
-                              max_backlog_seconds=settings.max_backlog_seconds, sample_rate=engine.sample_rate)
+                              max_backlog_seconds=settings.max_backlog_seconds, sample_rate=engine.sample_rate,
+                              max_batch=settings.max_batch)
         scheduler.start()
         state.engine, state.scheduler = engine, scheduler
-        log.info("Models ready on %s; accepting up to %d streams", state.models.device, settings.max_sessions)
+        log.info("Models ready on %s (%s); accepting up to %d streams, batches of up to %d", state.models.device,
+                 settings.precision, settings.max_sessions, settings.max_batch)
     except Exception as e:  # noqa: BLE001 - surface any load failure through /ready
         state.load_error = f"{type(e).__name__}: {e}"
         log.exception("Model loading failed")
@@ -91,10 +93,8 @@ async def ready() -> JSONResponse:
         "error": state.load_error,
     }
     if sch is not None:
-        st = sch.stats
-        body["streams"] = {"active": st.active_streams, "max": sch.max_streams,
-                           "mean_step_ms": round(st.mean_step_ms, 1), "rejected_full": st.rejected_full,
-                           "dropped_lagging": st.dropped_lagging, "errors": st.errors}
+        body["streams"] = {**sch.stats.snapshot(), "max": sch.max_streams, "max_batch": sch.max_batch,
+                           "precision": settings.precision}
     if m is not None:
         body["asr"] = m.asr_info.as_dict()
         body["eou"] = m.eou_info.as_dict()

@@ -8,12 +8,16 @@
 Each Tick covers one 160 ms model step: the new Nemotron tokens, the EOU model's
 per-frame end-of-turn probability, and whether it emitted <EOU>/<EOB> (after which
 its context is reset, as the model requires). Turn events are built on top (Phase 3).
+
+The scheduler steps many streams at once with `engine.step_streams(streams)`: one batched
+step per model for all of them (Phase 4). `Stream.step()` is the same for a single stream.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Union
 
 import numpy as np
 
@@ -42,14 +46,15 @@ class Tick:
 
 
 class Engine:
-    def __init__(self, models):
+    def __init__(self, models, precision: str = "fp32"):
         asr_cfg, eou_cfg = models.asr.cfg.preprocessor, models.eou.cfg.preprocessor
         diff = [k for k in _FEATURE_KEYS if str(asr_cfg.get(k)) != str(eou_cfg.get(k))]
         if diff:
             raise ValueError(f"ASR and EOU models need identical features to share them; differ in {diff}")
         self.featurizer = StreamingFeaturizer(models.asr.preprocessor, asr_cfg, models.device)
-        self.asr = ModelRunner(models.asr)
-        self.eou = ModelRunner(models.eou, watch_token="<EOU>")
+        self.precision = precision
+        self.asr = ModelRunner(models.asr, precision=precision)
+        self.eou = ModelRunner(models.eou, watch_token="<EOU>", precision=precision)
         if self.asr.shape != self.eou.shape:
             raise ValueError(f"step shapes differ: asr={self.asr.shape} eou={self.eou.shape}; "
                              "run Nemotron with att_context [70,1]")
@@ -67,6 +72,28 @@ class Engine:
 
     def new_stream(self) -> "Stream":
         return Stream(self)
+
+    def step_streams(self, streams: list["Stream"]) -> list[Union[Tick, Exception]]:
+        """One step for every stream (each must be ready()), batched per model. A stream whose
+        input is closed and has less than a full chunk left gets a short final step.
+
+        Returns a Tick per stream, or an Exception for a stream whose own output was bad (only
+        that stream must be dropped). Raises if the shared GPU work failed: then every stream
+        in the batch is unusable."""
+        finals = [not s.full_ready() for s in streams]
+        asr_out = self.asr.step([s.asr for s in streams], finals)
+        eou_out = self.eou.step([s.eou for s in streams], finals)
+        ticks: list[Union[Tick, Exception]] = []
+        for s, a, u in zip(streams, asr_out, eou_out):
+            if isinstance(a, Exception) or isinstance(u, Exception):
+                ticks.append(a if isinstance(a, Exception) else u)
+                continue
+            eou = self.eou_id in u.tokens
+            eob = self.eob_id is not None and self.eob_id in u.tokens
+            if eou or eob:
+                self.eou.reset_decoder(s.eou)
+            ticks.append(Tick(asr=a, eou=u, eou_emitted=eou, eob_emitted=eob))
+        return ticks
 
     def detokenize(self, ids: list[int]) -> str:
         return self.asr_tokenizer.ids_to_text(ids) if ids else ""
@@ -97,15 +124,19 @@ class Stream:
             self._add(self.e.featurizer.finish(self.feat))
             self.input_closed = True
 
+    def full_ready(self) -> bool:
+        """A full-size step can run (both models step in lockstep, so their pending frames match)."""
+        return self.e.asr.ready(self.asr) and self.e.eou.ready(self.eou)
+
     def ready(self) -> bool:
-        """A model step can run now (both models step in lockstep, so their pending frames match)."""
-        if self.e.asr.ready(self.asr) and self.e.eou.ready(self.eou):
-            return True
-        return self.input_closed and self.asr.pending.shape[1] > 0
+        """A model step can run now: a full chunk, or the short tail after close_input()."""
+        return self.full_ready() or (self.input_closed and self.asr.pending.shape[1] > 0)
 
     def step(self) -> Tick:
-        full = self.e.asr.ready(self.asr) and self.e.eou.ready(self.eou)
-        return self._tick(final=not full)
+        (tick,) = self.e.step_streams([self])
+        if isinstance(tick, Exception):
+            raise tick
+        return tick
 
     @property
     def done(self) -> bool:
@@ -134,12 +165,3 @@ class Stream:
     def _add(self, frames) -> None:
         self.e.asr.add_frames(self.asr, frames)
         self.e.eou.add_frames(self.eou, frames)
-
-    def _tick(self, final: bool) -> Tick:
-        (a,) = self.e.asr.step([self.asr], final=final)
-        (u,) = self.e.eou.step([self.eou], final=final)
-        eou = self.e.eou_id in u.tokens
-        eob = self.e.eob_id is not None and self.e.eob_id in u.tokens
-        if eou or eob:
-            self.e.eou.reset_decoder(self.eou)
-        return Tick(asr=a, eou=u, eou_emitted=eou, eob_emitted=eob)

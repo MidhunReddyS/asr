@@ -65,7 +65,7 @@ def test_state_does_not_grow(engine):
     for _ in range(3):
         for i in range(0, len(audio), 2560):
             st.feed(audio[i: i + 2560])
-    assert st.asr.hyp.alignments is None and len(st.asr.hyp.y_sequence) == 0
+    assert st.asr.dec is not None and not hasattr(st.asr.dec, "alignments")  # decoder state only
     assert st.asr.pending.shape[1] < 16 and st.feat.audio.size < 4096
 
 

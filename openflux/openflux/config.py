@@ -19,6 +19,10 @@ class Settings:
         default_factory=lambda: tuple(int(x) for x in _env("ASR_ATT_CONTEXT", "70,1").split(","))  # type: ignore[misc]
     )
     device: str = field(default_factory=lambda: _env("DEVICE", "cuda"))
+    # Model step precision: fp32, bf16 or fp16 (autocast; caches stay fp32). See PLAN.md Phase 4.
+    precision: str = field(default_factory=lambda: _env("PRECISION", "fp32"))
+    # Most streams stepped together in one batch (bigger rounds are split into several batches).
+    max_batch: int = field(default_factory=lambda: int(_env("MAX_BATCH", "64")))
     # Set to 0 to start the API without models (unit tests, protocol work on a laptop).
     load_models: bool = field(default_factory=lambda: _env("LOAD_MODELS", "1") not in ("0", "false", "no"))
 

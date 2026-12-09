@@ -3,7 +3,7 @@
 Self-hosted, Flux-style turn-aware streaming speech-to-text on open NVIDIA models
 (Nemotron Speech Streaming for the transcript, Parakeet realtime EOU for end of turn).
 
-**Status:** Phase 3 is done. `/v2/listen` is Flux-compatible and sends turn events, with eager mode, mulaw input and resampling, and a browser demo at `/`. Phase 4 (GPU batching and capacity on the server) is next.
+**Status:** Phase 3 is done. `/v2/listen` is Flux-compatible and sends turn events, with eager mode, mulaw input and resampling, and a browser demo at `/`. Phase 4 is in progress: the scheduler batches all streams into one GPU step per model (16 real-time streams verified on an RTX 5070 Ti laptop; the limit is higher and not yet measured). Next: the WebSocket load test, mixed precision, and the capacity number.
 
 ## Run (GPU server)
 
@@ -38,6 +38,9 @@ OPENFLUX_MODEL_TESTS=1 pytest                   # + end-to-end engine tests (GPU
 python tools/stream_wav.py tests/data/two_turns.wav --trace   # watch turns being detected
 python tools/eval_parity.py                     # streaming vs offline WER on 73 LibriSpeech clips
 python tools/listen.py tests/data/three_turns.wav --eot-threshold 0.9 --eager 0.6 --expect-turns 3
+python bench/batch_bench.py --check 16        # batched output == one stream at a time?
+python bench/batch_bench.py --sweep 1,4,8,16  # round time per batch size (guarded; stop other GPU work first)
+python bench/profile_step.py --streams 8 --split   # time per stage (encoders, decoding, features)
 # server with OPENFLUX_DEBUG_ENDPOINTS=1, then:
 python tools/ws_client.py a.wav b.wav c.wav d.wav e.wav --concurrency-check
 ```
