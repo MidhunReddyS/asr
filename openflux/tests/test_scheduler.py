@@ -1,0 +1,151 @@
+"""Scheduler + Session behaviour with a fake engine (no GPU needed)."""
+
+import asyncio
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(__file__))
+from fakes import FakeEngine, audio_for  # noqa: E402
+
+from openflux.scheduler import ClosedEvent, ErrorEvent, Scheduler, SchedulerFull, TickEvent  # noqa: E402
+from openflux.session import Session  # noqa: E402
+
+
+def make(engine=None, **kw):
+    kw.setdefault("max_streams", 8)
+    kw.setdefault("max_backlog_seconds", 60)
+    sch = Scheduler(engine or FakeEngine(), idle_wait=0.005, **kw)
+    sch.start()
+    return sch
+
+
+async def collect(session: Session, timeout: float = 10):
+    """All events until ClosedEvent -> (tokens, errors)."""
+    tokens, errors = [], []
+    while True:
+        ev = await asyncio.wait_for(session.next_event(), timeout)
+        if isinstance(ev, TickEvent):
+            tokens += ev.tick.asr.tokens
+        elif isinstance(ev, ErrorEvent):
+            errors.append(ev.code)
+        elif isinstance(ev, ClosedEvent):
+            return tokens, errors
+
+
+def test_concurrent_sessions_each_get_their_own_tokens_in_order():
+    sch = make()
+
+    async def client(i):
+        s = Session(sch)
+        want = [100 * i + k for k in range(20)]
+        data = audio_for(want)
+        for off in range(0, len(data), 999):  # odd packet size: int16 samples split across packets
+            s.send_audio(data[off: off + 999])
+            await asyncio.sleep(0)
+        s.finish()
+        return want, await collect(s)
+
+    async def main():
+        return await asyncio.gather(*(client(i) for i in range(1, 6)))
+
+    try:
+        for want, (got, errors) in asyncio.run(main()):
+            assert errors == []
+            assert got == want
+        assert sch.stats.active_streams == 0
+    finally:
+        sch.stop()
+
+
+def test_long_backlog_does_not_starve_other_streams():
+    eng = FakeEngine()
+    sch = make(eng)
+
+    async def main():
+        big, small = Session(sch), Session(sch)
+        big.send_audio(audio_for([1] * 50))
+        small.send_audio(audio_for([2] * 5))
+        big.finish()
+        small.finish()
+        await asyncio.gather(collect(big), collect(small))
+
+    try:
+        asyncio.run(main())
+        order = [tok for _, tok in eng.log]
+        # round-robin: the small stream's 5 steps all happen within the first ~10 steps
+        assert max(i for i, t in enumerate(order) if t == 2) < 12, order[:15]
+    finally:
+        sch.stop()
+
+
+def test_capacity_limit():
+    sch = make(max_streams=2)
+
+    async def main():
+        Session(sch)
+        Session(sch)
+        with pytest.raises(SchedulerFull):
+            Session(sch)
+
+    try:
+        asyncio.run(main())
+        assert sch.stats.rejected_full == 1
+    finally:
+        sch.stop()
+
+
+def test_stream_that_falls_behind_is_closed_with_error():
+    sch = make(FakeEngine(step_delay=0.02), max_backlog_seconds=1.0)
+
+    async def main():
+        s = Session(sch)
+        s.send_audio(audio_for([7] * 20))  # 3.2 s arrives at once; GPU "takes" 20 ms/step
+        return await collect(s)
+
+    try:
+        tokens, errors = asyncio.run(main())
+        assert errors == ["TOO_FAR_BEHIND"]
+        assert sch.stats.dropped_lagging == 1 and sch.stats.active_streams == 0
+    finally:
+        sch.stop()
+
+
+def test_cancel_frees_the_slot():
+    sch = make(max_streams=1)
+
+    async def main():
+        s = Session(sch)
+        s.send_audio(audio_for([1, 2, 3]))
+        s.cancel()
+        for _ in range(200):
+            if sch.stats.active_streams == 0:
+                break
+            await asyncio.sleep(0.005)
+        Session(sch)  # slot is free again
+
+    try:
+        asyncio.run(main())
+    finally:
+        sch.stop()
+
+
+def test_failing_stream_does_not_affect_others():
+    sch = make(FakeEngine(fail_on=(666,)))
+
+    async def main():
+        bad, good = Session(sch), Session(sch)
+        bad.send_audio(audio_for([1, 666, 2]))
+        good.send_audio(audio_for([5, 6, 7, 8]))
+        bad.finish()
+        good.finish()
+        return await asyncio.gather(collect(bad), collect(good))
+
+    try:
+        (bad_tokens, bad_err), (good_tokens, good_err) = asyncio.run(main())
+        assert bad_err == ["INTERNAL"] and bad_tokens == [1]
+        assert good_err == [] and good_tokens == [5, 6, 7, 8]
+        assert sch.stats.errors == 1
+    finally:
+        sch.stop()

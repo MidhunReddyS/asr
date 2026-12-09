@@ -26,6 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends g++ git \
 COPY openflux/ ./openflux/
 COPY scripts/ ./scripts/
 COPY tools/ ./tools/
+COPY client/ ./client/
 
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=300s CMD curl -fs http://localhost:8000/health || exit 1

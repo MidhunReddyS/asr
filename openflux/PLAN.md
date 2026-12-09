@@ -61,48 +61,59 @@ What this changes in the design:
 
 ---
 
-## 2. Wire protocol (Flux-style)
+## 2. Wire protocol (Flux-style): implemented in Phase 3
 
-`GET ws://host:8000/v2/listen?<params>` with header `Authorization: Token <key>`
+`ws://host:8000/v2/listen?<params>`. Message shapes follow Deepgram Flux's API reference
+(checked 2026-12), so Flux client code can be ported by changing the URL. API-key auth comes in Phase 5.
 
 | Query param | Default | Meaning |
 |---|---|---|
-| `encoding` | `linear16` | `linear16` or `mulaw` |
-| `sample_rate` | `16000` | Input rate. Anything other than 16 kHz is resampled on the server |
-| `eot_threshold` | `0.7` | End-of-turn confidence needed for `EndOfTurn` (0.5–0.9) |
-| `eager_eot_threshold` | unset | Turns on `EagerEndOfTurn` / `TurnResumed`. Must be ≤ `eot_threshold` |
-| `eot_timeout_ms` | `5000` | Force `EndOfTurn` after this much time without new words |
+| `encoding` | `linear16` | `linear16` or `mulaw` (anything else gives `Error BAD_REQUEST`) |
+| `sample_rate` | `16000` | 8000–48000. Any rate other than 16 kHz is resampled on the server (soxr, streaming) |
+| `eot_threshold` | `0.7` (`OPENFLUX_DEFAULT_EOT_THRESHOLD`) | 0.5–1.0. Confidence needed for a model-triggered `EndOfTurn`. 1.0 means only timeout/manual end a turn |
+| `eager_eot_threshold` | unset | 0.3–0.9, ≤ `eot_threshold`. Turns on `EagerEndOfTurn` / `TurnResumed` |
+| `eot_timeout_ms` | `5000` | 500–60000. `EndOfTurn` (trigger `timeout`) after this long without new words |
+| `model` | `flux-general-en` | Accepted for compatibility; ignored |
+| `keyterm`, `language_hint`, `redact`, `numerals`, `profanity_filter` | — | Not supported: the server sends `Warning UNSUPPORTED_PARAMETER` and ignores them |
 
-**Client → server:** binary audio frames (any size), plus JSON control messages:
-`{"type":"CloseStream"}` (flush, send the final events, close) and
-`{"type":"ForceEndOfTurn"}`.
+**Client → server:** binary audio frames (any size) and JSON text frames:
+- `{"type":"CloseStream"}`: flush, send the final events, then the server closes the socket.
+- `{"type":"ForceEndTurn"}`: gives `EndOfTurn` with `trigger:"manual"`.
+- `{"type":"Configure","thresholds":{…}}`: gives `ConfigureSuccess` / `ConfigureFailure`.
+- Anything else gives `Warning UNKNOWN_MESSAGE`.
 
-**Server → client:**
+**Server → client** (`sequence_id` counts every message from 0):
 ```jsonc
 {"type":"Connected","request_id":"…","sequence_id":0}
-{"type":"TurnInfo","event":"Update","turn_index":0,
- "audio_window_start":0.0,"audio_window_end":1.84,
- "transcript":"what's the weather","words":[{"word":"what's","confidence":0.97}, …],
- "end_of_turn_confidence":0.12,"request_id":"…","sequence_id":7}
-{"type":"Error","code":"BAD_PARAM","description":"…"}
+{"type":"TurnInfo","request_id":"…","sequence_id":7,"event":"EndOfTurn","turn_index":0,
+ "audio_window_start":0.96,"audio_window_end":4.8,
+ "transcript":"Hi, I need to change my flight to Boston",
+ "words":[{"word":"Hi,","confidence":0.98,"start":0.96,"end":1.04}, …],
+ "end_of_turn_confidence":0.92,"trigger":"model"}
+{"type":"Error","sequence_id":0,"code":"BAD_REQUEST","description":"…"}
 ```
-`transcript` always holds the **full text of the current turn** (not only the newest piece).
-We follow Flux's event names so existing Flux client code ports easily. Check field
-names against Deepgram's docs before claiming compatibility.
+- Events: `StartOfTurn`, `Update` (about every 0.25 s of audio during a turn), `EagerEndOfTurn`, `TurnResumed`, `EndOfTurn`.
+- `trigger` (EndOfTurn only): `model`, `timeout`, `manual`, plus `end_of_stream` when `CloseStream` ends an open turn.
+- Error codes: `BAD_REQUEST`, `NOT_READY`, `AT_CAPACITY` (1013), `TOO_FAR_BEHIND`, `INTERNAL`.
 
-### Turn state machine (per session)
+### Turn state machine and confidence (`openflux/turn.py`)
 ```
-IDLE ──first non-blank token──▶ IN_TURN            emit StartOfTurn
-IN_TURN: transcript changed / every 240 ms         emit Update
-IN_TURN: p_eot ≥ eager_eot_threshold (once)        emit EagerEndOfTurn → EAGER
-EAGER:   new words, or p_eot < eager − 0.1         emit TurnResumed   → IN_TURN
-IN_TURN|EAGER: p_eot ≥ eot_threshold
-            or EOU model emitted <EOU>
-            or no new words for eot_timeout_ms     emit EndOfTurn, turn_index++ → IDLE
+IDLE ──first word──▶ IN_TURN                               StartOfTurn
+IN_TURN: every ~0.25 s of audio                            Update
+IN_TURN: conf ≥ eager_eot_threshold                        EagerEndOfTurn → EAGER
+EAGER:   any new token                                     TurnResumed    → IN_TURN
+IN_TURN|EAGER: conf ≥ eot_threshold (<1.0)                 EndOfTurn trigger=model
+               no new words for eot_timeout_ms             EndOfTurn trigger=timeout
+               ForceEndTurn / CloseStream                  EndOfTurn trigger=manual / end_of_stream
 ```
-`p_eot` = probability of the `<EOU>` token, computed from the EOU model's joint scores
-on **every** frame (blank frames included). Smooth it over the last ~3 frames, then
-calibrate it on real data (Phase 6).
+`end_of_turn_confidence` is built from **events**, because the raw `<EOU>` log-probability is not
+calibrated (Phase 1 finding 4):
+- When the EOU model emits `<EOU>`/`<EOB>` with no new words since, confidence becomes **0.6** (`OPENFLUX_EOU_CONFIDENCE`). It then rises linearly to 1.0 over **1.0 s** (`OPENFLUX_EOU_RAMP_SECONDS`) of continued silence.
+- Before any `<EOU>`, silence alone raises it to at most 0.45 over 3 s. That can trigger eager mode but never `EndOfTurn`.
+- Any new word resets it.
+
+So `eot_threshold` acts as a **hold time after `<EOU>`**: 0.7 → +0.25 s, 0.8 → +0.5 s,
+0.9 → +0.75 s. Fitting a properly calibrated score on conversational data is Phase 6.
 
 ---
 
@@ -122,30 +133,65 @@ Each phase ends with something that runs and a test that proves it.
 **Done when:** `docker compose up` gives `/ready` = 200 on the GPU box.
 
 ### Phase 1 — Stateless streaming engine (single stream)
-- [ ] `engine/features.py`: port `CacheFeatureBufferer`, state split into a per-stream object
-- [ ] `engine/model_runner.py`: `ModelRunner(model).step(states: list[StreamState], chunks) -> list[StepResult]`. Works for a batch of 1 first
-- [ ] `engine/state.py`: `StreamState` (cache_last_channel, cache_last_time, cache_len, feature buffer, previous hypothesis, emitted tokens)
-- [ ] Turn handling: **do not** reset the Nemotron cache at EOU (keep its context). Track a token offset per turn instead. The EOU model **must** reset after `<EOU>`, otherwise it goes silent (Phase 0 finding)
-- [ ] `tools/stream_wav.py`: feed a WAV through the engine in real time, print the tokens
+- [x] `engine/features.py`: `StreamingFeaturizer` + per-stream `FeatureState`. **Exactly** matches NeMo's offline features (tested, any packet size). 16 ms lookahead, bounded buffer
+- [x] `engine/model_runner.py`: `ModelRunner(model).step(states)` with per-stream `ModelStreamState` (caches, pending frames, pre-encode cache, decoder state). Batch of 1 per stream for now
+- [x] `engine/stream.py`: `Engine` / `Stream` share one featurizer and run Nemotron and the EOU model in lockstep, 160 ms per `Tick`
+- [x] Turn handling: Nemotron is never reset. Tokens move out of the hypothesis every step (only the decoder state stays). The EOU model resets after `<EOU>`/`<EOB>`, so both turns in the test clip are now detected
+- [x] `tools/stream_wav.py` (turns + `--trace`), `tools/eval_parity.py` (LibriSpeech exit test)
 
 **Done when:** the streaming transcript of a LibriSpeech sample is within ~1% WER of the same model's offline `transcribe()`.
 
+**Result (2026-12-09):** 73 LibriSpeech dev-clean clips (481 s): offline 5.65% WER, streaming 5.65%. **Streaming = offline on 73/73 clips.**
+
+#### Phase 1 findings
+1. **The two models share features and step timing.** Their preprocessors are identical (128 mel, n_fft 512, no normalisation) and so are their streaming shapes at [70,1]: first step 9 frames, then 16 new + 9 cached frames, 2 encoder frames out. One featurizer per stream feeds both, and `Engine` checks this at startup.
+2. **Memory leak avoided:** with `preserve_alignments`, NeMo keeps every frame's full-vocabulary scores and every token forever. The runner moves them out each step and keeps only `dec_state`. `tests/test_engine_e2e.py` checks the state stays flat.
+3. **Bug found: `transcribe()` leaves dropout on.** NeMo's `transcribe()` "unfreezes" the encoder/decoder/joint when it finishes, which puts them in train mode. Streaming afterwards was random and wrong (14.5% WER, nondeterministic). `ModelRunner` now forces eval mode before every step, and there's a regression test. The server must never call `transcribe()` on the serving models anyway.
+4. **`<EOU>` probability is not a usable confidence as is.** Its log-probability is about −950 during speech, about −200 in silence and just before `<EOU>`, and 0 at `<EOU>`. Phase 3 needs a calibrated score (e.g. temperature/affine on the logit margin, fitted in Phase 6) to drive `eot_threshold` / `eager_eot_threshold`. The `<EOU>` token itself is the reliable signal: it fired 0.8 s and 0.3 s after the last word of each turn in the test clip.
+5. **Punctuation lands in the next turn:** Nemotron outputs a sentence's full stop together with the *next* word (`'. Actually'`). Phase 3's TurnManager should move leading punctuation back to the turn that just ended.
+6. **Laptop speed:** 0.43× real time for both models on the GTX 1050 Ti (torch 2.6). It's only usable for correctness work; speed must be measured on the server.
+
 ### Phase 2 — Many sessions, correct
-- [ ] `session.py`: one `Session` per WebSocket (audio buffer, 2× StreamState, outgoing queue)
-- [ ] `scheduler.py`: **one** inference thread owns the GPU. Sessions submit chunks through a queue, so no two threads touch the model
-- [ ] Backpressure: cap queued audio per session. Close a session that falls too far behind, with an `Error` message
-- [ ] `max_sessions` limit: reject new connections cleanly when full
+- [x] `session.py`: one `Session` per WebSocket. Turns linear16 bytes into samples (handles an int16 sample split across messages) and receives scheduler events thread-safely on an `asyncio.Queue`
+- [x] `scheduler.py`: **one** thread owns the GPU. Each round: move every inbox's audio into its stream (features only), then give each stream that is ready **one** 160 ms step (round-robin, so a big backlog can't starve others). One failing stream gets an `INTERNAL` error; the others carry on
+- [x] `Stream` API split into `ingest` / `ready` / `step` / `close_input`. Phase 4 batches the "one step per ready stream" part
+- [x] Backpressure: a stream whose unprocessed audio exceeds `OPENFLUX_MAX_BACKLOG_SECONDS` (default 5) gets `TOO_FAR_BEHIND` and is closed
+- [x] `OPENFLUX_MAX_SESSIONS` limit: a new connection over the limit gets `AT_CAPACITY` (close code 1013). A disconnect frees the slot immediately
+- [x] `/debug/stream` (only with `OPENFLUX_DEBUG_ENDPOINTS=1`): raw per-step output with token ids. `/ready` reports stream stats. `tools/ws_client.py` with `--concurrency-check`
+- [x] Tests: `tests/test_scheduler.py` and `tests/test_debug_ws.py` use a fake engine (`tests/fakes.py`), so the scheduling logic is tested without a GPU
 
 **Done when:** 5 clients stream 5 different WAVs at once and each transcript matches its single-stream run.
 
+**Result (2026-12-09):** `two_turns.wav` + 4 LibriSpeech clips (73 s total) over WebSockets: **all 5 concurrent streams gave token-for-token the same output as their single-stream runs**, with 0 errors and 0 dropped. The laptop managed 0.40× real time *in total* (mean 371 ms per step for both models), so on this GPU even one live stream falls behind. Capacity is a server question for Phase 4.
+
 ### Phase 3 — Turn detection and protocol
-- [ ] `/v2/listen` endpoint: check query params, `Connected` message, binary/JSON frames, `CloseStream` flushes the last partial chunk (pad with silence)
-- [ ] Per-frame `p_eot` from the EOU model's joint scores
-- [ ] `turn.py`: the TurnManager state machine above. Pure Python, no torch, fully unit-tested
-- [ ] Word confidences (average token probability per word) and `audio_window_start/end`
-- [ ] Port the demo client to the new protocol and an AudioWorklet (ScriptProcessor is deprecated)
+- [x] `/v2/listen` (`listen.py`): query validation, `Connected`, binary + JSON frames, `CloseStream` flush, `ForceEndTurn`, `Configure`, `Warning`s. Message shapes checked against Flux's API reference
+- [x] End-of-turn confidence from `<EOU>` events plus silence (section 2). Each `Tick` keeps the raw per-frame `<EOU>` log-prob for Phase 6 calibration
+- [x] `turn.py`: the TurnManager state machine. Pure Python; 13 unit tests cover every transition
+- [x] Words with confidence (mean token probability) and `start`/`end`; `audio_window_start/end`. Nemotron emits the previous sentence's "." with the next word, so a turn's leading punctuation is dropped and its first letter is capitalised
+- [x] `audio.py`: `mulaw` and any sample rate from 8 to 48 kHz, through soxr's streaming resampler (no clicks at packet boundaries)
+- [x] Browser demo at `/` (`client/`):
+  - AudioWorklet capture at the device's own rate
+  - threshold settings, live turns, eager/resumed shown
+  - event log and an "End turn now" button (ForceEndTurn)
+- [x] `tools/listen.py`: streams a WAV to `/v2/listen`, prints the events, `--expect-turns N`
+- [x] Fake-engine endpoint tests: `tests/test_listen.py` (13 tests)
 
 **Done when:** unit tests cover every state change. A 3-utterance WAV with pauses produces exactly 3 `EndOfTurn`s with the right text.
+
+**Result (2026-12-09):** `tests/data/three_turns.wav` has 3 utterances; the 2nd has a 0.7 s pause mid-sentence.
+- `eot_threshold=0.9`: **exactly 3 EndOfTurns, all with correct text**, each 0.8–1.1 s after the last word. The result is the same at 8 kHz (server-side resampling) and from the browser demo (48 kHz AudioWorklet).
+- With `eager_eot_threshold=0.6`: `EagerEndOfTurn` arrives **0.8 s before** each `EndOfTurn`, with the same transcript. At the mid-sentence pause it fires and is then cancelled by `TurnResumed`, as in Flux.
+- Default `eot_threshold=0.7`: faster (+0.25 s after `<EOU>`), but the 0.7 s hesitation splits turn 2 into "I was thinking" | "Maybe next Friday…".
+- This is now a model test (`test_three_turns_with_hesitation_flux_events`). All 59 tests pass.
+
+#### Phase 3 findings
+1. **The EOU model is quick and fairly semantic.**
+   - It ended "…change fee be?" 0.16 s after the last word, and "…to Boston" after about 1.1 s.
+   - But it also fires on a 0.7 s hesitation ("I was thinking …").
+   - Clients choose the trade-off with `eot_threshold` (the hold time) or use eager mode. Suggested voice-agent defaults: `eager_eot_threshold=0.6`, `eot_threshold=0.9`.
+2. **Turn-final punctuation is lost.** Nemotron emits "." / "?" only when the next word starts, so `EndOfTurn` transcripts end without punctuation. Possible fixes for Phase 6: send the punctuation from the start of the next turn as a late correction, or read Nemotron's punctuation logits at EOU time.
+3. **The EOU model also fires in leading silence** (0.7 s into a stream). This is harmless: an `<EOU>` outside a turn is ignored.
 
 ### Phase 4 — Batched GPU scheduler (throughput)
 - [ ] Each tick (≈ every 80 ms, or sooner when the batch is full), take every session that has a chunk ready
@@ -191,7 +237,7 @@ openflux/
     turn.py            TurnManager state machine             [P3]
     audio.py           decoding, resampling, mulaw           [P3/P5]
     engine/
-      state.py  features.py  model_runner.py  models.py      [P1]
+      features.py  model_runner.py  stream.py  models.py      [P1]
   scripts/download_models.py                                 [P0]
   tools/stream_wav.py                                        [P1]
   bench/load_test.py                                         [P4]

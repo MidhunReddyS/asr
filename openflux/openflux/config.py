@@ -24,9 +24,12 @@ class Settings:
 
     # Audio the engine runs on internally. Client audio is converted to this.
     model_sample_rate: int = 16000
-    chunk_ms: int = field(default_factory=lambda: int(_env("CHUNK_MS", "80")))
 
     max_sessions: int = field(default_factory=lambda: int(_env("MAX_SESSIONS", "32")))
+    # Close a stream whose unprocessed audio exceeds this (the GPU can't keep up with it).
+    max_backlog_seconds: float = field(default_factory=lambda: float(_env("MAX_BACKLOG_SECONDS", "5")))
+    # /debug/stream: raw per-step engine output. Development only; off unless enabled.
+    debug_endpoints: bool = field(default_factory=lambda: _env("DEBUG_ENDPOINTS", "0") in ("1", "true", "yes"))
     api_keys: frozenset[str] = field(
         default_factory=lambda: frozenset(k.strip() for k in _env("API_KEYS", "").split(",") if k.strip())
     )
@@ -34,10 +37,10 @@ class Settings:
     # Defaults for per-connection turn parameters (clients can override via query string).
     default_eot_threshold: float = field(default_factory=lambda: float(_env("DEFAULT_EOT_THRESHOLD", "0.7")))
     default_eot_timeout_ms: int = field(default_factory=lambda: int(_env("DEFAULT_EOT_TIMEOUT_MS", "5000")))
-
-    @property
-    def chunk_samples(self) -> int:
-        return self.model_sample_rate * self.chunk_ms // 1000
+    # End-of-turn confidence (openflux.turn): value when the EOU model emits <EOU>, and how many
+    # seconds of continued silence it takes to rise to 1.0. Calibrated properly in Phase 6.
+    eou_confidence: float = field(default_factory=lambda: float(_env("EOU_CONFIDENCE", "0.6")))
+    eou_ramp_seconds: float = field(default_factory=lambda: float(_env("EOU_RAMP_SECONDS", "1.0")))
 
     @property
     def auth_enabled(self) -> bool:

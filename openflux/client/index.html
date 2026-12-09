@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenFlux — live turn detection</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #1c2330; --muted: #677285; --line: #e3e6eb;
+    --accent: #2f6fdb; --ok: #1f8a5b; --warn: #b7791f; --bad: #c2413b;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #12151b; --panel: #1a1f27; --ink: #e6e9ef; --muted: #8b95a7; --line: #2a313c; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); }
+  main { max-width: 980px; margin: 0 auto; padding: 28px 20px 40px; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .status { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .dot.live { background: var(--ok); } .dot.err { background: var(--bad); }
+
+  .controls { margin-top: 18px; display: flex; gap: 14px; align-items: end; flex-wrap: wrap;
+              background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  label { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+  input[type=number] { width: 90px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+                       background: var(--bg); color: var(--ink); font: inherit; }
+  button { font: inherit; padding: 8px 16px; border-radius: 8px; border: 1px solid var(--line);
+           background: var(--bg); color: var(--ink); cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  .meter { flex: 1; min-width: 160px; }
+  .bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin-top: 4px; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .12s linear; }
+  #conf-bar.hot > div { background: var(--warn); }
+
+  .grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; margin-top: 16px; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px;
+            min-height: 320px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 10px; }
+  .turn { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); margin-bottom: 8px; }
+  .turn .meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; display: flex; gap: 10px; }
+  .turn.live { border-color: var(--accent); }
+  .turn.eager { border-style: dashed; border-color: var(--warn); }
+  .empty { color: var(--muted); font-size: 14px; }
+  #log { font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; max-height: 420px; overflow: auto; }
+  #log div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ev-StartOfTurn { color: var(--accent); } .ev-EndOfTurn { color: var(--ok); }
+  .ev-EagerEndOfTurn { color: var(--warn); } .ev-TurnResumed { color: var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>OpenFlux — live turn detection</h1>
+      <div class="sub">Nemotron Speech Streaming + Parakeet EOU over <code>/v2/listen</code></div>
+    </div>
+    <div class="status"><span id="dot" class="dot"></span><span id="status">Idle</span></div>
+  </header>
+
+  <div class="controls">
+    <button id="start" class="primary">Start microphone</button>
+    <button id="stop" disabled>Stop</button>
+    <button id="force" disabled title="Send ForceEndTurn">End turn now</button>
+    <label>eot_threshold <input id="eot" type="number" min="0.5" max="1" step="0.05" value="0.9"></label>
+    <label>eager_eot_threshold <input id="eager" type="number" min="0.3" max="0.9" step="0.05" value="0.6" placeholder="off"></label>
+    <div class="meter">
+      <label>Mic level</label><div class="bar" id="level-bar"><div></div></div>
+    </div>
+    <div class="meter">
+      <label>End-of-turn confidence <span id="conf-val">0.00</span></label>
+      <div class="bar" id="conf-bar"><div></div></div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <section>
+      <h2>Turns</h2>
+      <div id="turns"><div class="empty">Start the microphone and speak. Each finished turn appears here.</div></div>
+    </section>
+    <section>
+      <h2>Events</h2>
+      <div id="log"></div>
+    </section>
+  </div>
+</main>
+<script src="/client/app.js"></script>
+</body>
+</html>

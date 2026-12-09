@@ -1,16 +1,30 @@
-"""FastAPI entry point. Phase 0: health/readiness + model loading; /v2/listen lands in Phase 3."""
+"""FastAPI entry point.
+
+Phase 0: /health, /ready, background model loading.
+Phase 2: one Scheduler thread owns the GPU; /debug/stream exposes raw per-step output.
+Phase 3: /v2/listen (Flux-style turn events) replaces /debug/stream for clients.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+import os
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from openflux.config import settings
+from openflux.listen import handle_listen
+from openflux.protocol import Error
+from openflux.scheduler import ClosedEvent, ErrorEvent, Scheduler, SchedulerFull, TickEvent
+from openflux.session import Session
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("openflux")
@@ -18,6 +32,8 @@ log = logging.getLogger("openflux")
 
 class _State:
     models = None  # openflux.engine.models.LoadedModels once loaded
+    engine = None  # openflux.engine.stream.Engine (or a test double with detokenize/frame_seconds)
+    scheduler: Optional[Scheduler] = None
     load_error: Optional[str] = None
 
 
@@ -27,12 +43,18 @@ state = _State()
 async def _load_models() -> None:
     # Imported lazily so the API (and its tests) can run without torch/NeMo installed.
     from openflux.engine.models import load_all
+    from openflux.engine.stream import Engine
 
     try:
         state.models = await asyncio.to_thread(
             load_all, settings.asr_model, settings.eou_model, settings.device, list(settings.asr_att_context)
         )
-        log.info("Models ready on %s", state.models.device)
+        engine = Engine(state.models)
+        scheduler = Scheduler(engine, max_streams=settings.max_sessions,
+                              max_backlog_seconds=settings.max_backlog_seconds, sample_rate=engine.sample_rate)
+        scheduler.start()
+        state.engine, state.scheduler = engine, scheduler
+        log.info("Models ready on %s; accepting up to %d streams", state.models.device, settings.max_sessions)
     except Exception as e:  # noqa: BLE001 - surface any load failure through /ready
         state.load_error = f"{type(e).__name__}: {e}"
         log.exception("Model loading failed")
@@ -46,6 +68,8 @@ async def lifespan(app: FastAPI):
     yield
     if task and not task.done():
         task.cancel()
+    if state.scheduler:
+        state.scheduler.stop()
 
 
 app = FastAPI(title="OpenFlux", version="0.0.1", lifespan=lifespan)
@@ -58,15 +82,108 @@ async def health() -> dict:
 
 @app.get("/ready")
 async def ready() -> JSONResponse:
-    m = state.models
+    m, sch = state.models, state.scheduler
     body = {
-        "ready": m is not None,
+        "ready": sch is not None,
         "device": m.device if m else None,
         "asr_model": settings.asr_model,
         "eou_model": settings.eou_model,
         "error": state.load_error,
     }
+    if sch is not None:
+        st = sch.stats
+        body["streams"] = {"active": st.active_streams, "max": sch.max_streams,
+                           "mean_step_ms": round(st.mean_step_ms, 1), "rejected_full": st.rejected_full,
+                           "dropped_lagging": st.dropped_lagging, "errors": st.errors}
     if m is not None:
         body["asr"] = m.asr_info.as_dict()
         body["eou"] = m.eou_info.as_dict()
-    return JSONResponse(body, status_code=200 if m is not None else 503)
+    return JSONResponse(body, status_code=200 if sch is not None else 503)
+
+
+# ---- /debug/stream (Phase 2; development only) ----------------------------------------------------
+async def _reject(ws: WebSocket, code: str, description: str, ws_code: int) -> None:
+    await ws.send_json(Error(code=code, description=description).model_dump())
+    await ws.close(ws_code)
+
+
+def _tick_json(tick) -> dict:
+    e = state.engine
+    logp = tick.logp_eou
+    return {
+        "type": "Tick",
+        "start": round(tick.asr.frame_start * e.frame_seconds, 3),
+        "tokens": tick.asr.tokens,
+        "text": e.detokenize(tick.asr.tokens),
+        "eou": tick.eou_emitted,
+        "eob": tick.eob_emitted,
+        "logp_eou": round(logp, 2) if math.isfinite(logp) else None,
+    }
+
+
+async def _pump(ws: WebSocket, session: Session) -> None:
+    """Scheduler events -> client, until the stream is closed."""
+    while True:
+        ev = await session.next_event()
+        if isinstance(ev, TickEvent):
+            await ws.send_json(_tick_json(ev.tick))
+        elif isinstance(ev, ErrorEvent):
+            await ws.send_json(Error(code=ev.code, description=ev.description).model_dump())
+        elif isinstance(ev, ClosedEvent):
+            await ws.close()
+            return
+
+
+@app.websocket("/debug/stream")
+async def debug_stream(ws: WebSocket) -> None:
+    """Raw engine output: one {"type":"Tick"} per 160 ms step. Audio: linear16, 16 kHz, mono.
+    Send {"type":"CloseStream"} to flush; the server closes the socket when done."""
+    await ws.accept()
+    if not settings.debug_endpoints:
+        return await _reject(ws, "NOT_ENABLED", "set OPENFLUX_DEBUG_ENDPOINTS=1", 1008)
+    if state.scheduler is None:
+        return await _reject(ws, "NOT_READY", "models are still loading", 1013)
+    try:
+        session = Session(state.scheduler)
+    except SchedulerFull as e:
+        return await _reject(ws, "AT_CAPACITY", str(e), 1013)
+
+    pump = asyncio.create_task(_pump(ws, session))
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect()
+            if msg.get("bytes"):
+                session.send_audio(msg["bytes"])
+            elif msg.get("text"):
+                try:
+                    kind = json.loads(msg["text"]).get("type")
+                except (ValueError, AttributeError):
+                    kind = None
+                if kind == "CloseStream":
+                    session.finish()
+                    break
+        await pump  # flush: remaining ticks, then the server closes the socket
+    except Exception as e:  # noqa: BLE001 - client gone (disconnect / failed send): free the stream
+        if not isinstance(e, WebSocketDisconnect):
+            log.info("debug stream %d ended: %s: %s", session.id, type(e).__name__, e)
+        session.cancel()
+        pump.cancel()
+
+
+# ---- /v2/listen (Phase 3): Flux-style turn events ----------------------------------------------------
+@app.websocket("/v2/listen")
+async def listen(ws: WebSocket) -> None:
+    await handle_listen(ws, state.scheduler, state.engine, settings)
+
+
+# ---- browser demo at / ---------------------------------------------------------------------------------
+_CLIENT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "client")
+
+if os.path.isdir(_CLIENT_DIR):
+    @app.get("/", include_in_schema=False)
+    async def index() -> FileResponse:
+        return FileResponse(os.path.join(_CLIENT_DIR, "index.html"))
+
+    app.mount("/client", StaticFiles(directory=_CLIENT_DIR), name="client")

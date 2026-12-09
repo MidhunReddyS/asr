@@ -3,6 +3,7 @@
 nemo_toolkit[asr]==2.5.0
 # pyarrow 26 needs NumPy 2, but NeMo 2.5.0 keeps NumPy 1.26 (found in the Phase 0 Docker test).
 pyarrow<26
+soxr>=0.3          # streaming resampler for non-16 kHz client audio
 fastapi>=0.110
 uvicorn[standard]>=0.29
 numpy
