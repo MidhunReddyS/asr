@@ -49,7 +49,9 @@ def split(engine, run, args) -> None:
         for impl in ("cuda_graphs_impl", "torch_impl"):
             setattr(runner.decoder, impl, timed(f"{role} rnnt decode", getattr(runner.decoder, impl)))
         runner._collect = timed(f"{role} _collect", runner._collect)
-    engine.featurizer.push = timed("features", engine.featurizer.push)
+    from openflux.engine import model_runner
+    model_runner._EncoderGraph.run = timed("encoder graphs", model_runner._EncoderGraph.run)  # both models
+    engine.featurizer.push_many = timed("features", engine.featurizer.push_many)
     sync()
     t0 = time.perf_counter()
     run(5, args.rounds)
@@ -66,21 +68,23 @@ def main() -> None:
     ap.add_argument("--streams", type=int, default=8)
     ap.add_argument("--rounds", type=int, default=15)
     ap.add_argument("--precision", default=s.precision)
+    ap.add_argument("--cuda-graphs", type=int, default=int(s.cuda_graphs), choices=[0, 1])
     ap.add_argument("--top", type=int, default=30)
     ap.add_argument("--split", action="store_true", help="synced time per stage instead of cProfile")
     args = ap.parse_args()
 
     if torch.cuda.is_available():
         torch.cuda.set_per_process_memory_fraction(0.5)
-    engine = Engine(load_all(s.asr_model, s.eou_model, s.device, list(s.asr_att_context)), precision=args.precision)
+    engine = Engine(load_all(s.asr_model, s.eou_model, s.device, list(s.asr_att_context)), precision=args.precision,
+                    cuda_graphs=bool(args.cuda_graphs), max_batch=max(1, args.streams))
+    engine.warm_up(args.streams)
     speech = np.concatenate([a for _, a in load_clips(8)])
     streams = [engine.new_stream() for _ in range(args.streams)]
     offs = [i * 37 * STEP for i in range(args.streams)]
 
     def run(r0: int, n: int) -> None:
         for r in range(r0, r0 + n):
-            for st, o in zip(streams, offs):
-                st.ingest(speech[o + r * STEP: o + (r + 1) * STEP])
+            engine.ingest_streams(streams, [speech[o + r * STEP: o + (r + 1) * STEP] for o in offs])
             engine.step_streams([st for st in streams if st.ready()])
         sync()
 

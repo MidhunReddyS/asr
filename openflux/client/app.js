@@ -36,6 +36,7 @@ function turnNode(m) {
 }
 
 function onMessage(m) {
+  Metrics.onEvent(m);
   if (m.type === "Connected") { setStatus("Listening", "live"); return; }
   if (m.type === "Error") { setStatus(`${m.code}: ${m.description}`, "err"); log("Error", m.description); return; }
   if (m.type !== "TurnInfo") { log(m.type, JSON.stringify(m)); return; }
@@ -78,6 +79,7 @@ async function start() {
                                   eot_threshold: $("eot").value });
   if ($("eager").value) q.set("eager_eot_threshold", $("eager").value);
   const proto = location.protocol === "https:" ? "wss" : "ws";
+  Metrics.reset(ctx.sampleRate);
   ws = new WebSocket(`${proto}://${location.host}/v2/listen?${q}`);
   ws.binaryType = "arraybuffer";
   setStatus("Connecting…");
@@ -86,7 +88,10 @@ async function start() {
   ws.onerror = () => setStatus("Connection error", "err");
   node.port.onmessage = ({ data }) => {
     setBar("level-bar", data.peak * 1.5);
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(data.pcm);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(data.pcm);
+      Metrics.onSent(data.pcm.byteLength / 2);
+    }
   };
   $("stop").disabled = false;
   $("force").disabled = false;

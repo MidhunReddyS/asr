@@ -73,24 +73,29 @@ class StreamingFeaturizer:
 
     def push(self, st: FeatureState, samples: np.ndarray) -> torch.Tensor:
         """Add float32 mono samples in [-1, 1]; return newly computable frames [n_feat, n]."""
-        if st.finished:
-            raise RuntimeError("stream already finished")
-        if samples.size:
-            st.audio = np.concatenate([st.audio, samples.astype(np.float32, copy=False)])
-            st.total_samples += samples.size
-        return self._emit(st)
+        return self.push_many([(st, samples)])[0]
+
+    def push_many(self, items: list[tuple[FeatureState, np.ndarray]]) -> list[torch.Tensor]:
+        """`push` for many streams at once: ONE preprocessor call for all of them (Phase 4).
+
+        Each stream's window is right-padded with zeros to the longest one and passed with its
+        own length. That gives exactly the single-stream frames: the STFT pads with zeros anyway
+        (center=True, constant), and NeMo masks every frame past an item's length."""
+        for st, samples in items:
+            if st.finished:
+                raise RuntimeError("stream already finished")
+            if samples.size:
+                st.audio = np.concatenate([st.audio, samples.astype(np.float32, copy=False)])
+                st.total_samples += samples.size
+        return self._emit_many([st for st, _ in items])
 
     def finish(self, st: FeatureState) -> torch.Tensor:
         """End of stream: return the remaining frames (right edge zero-padded, as offline)."""
         st.finished = True
-        return self._emit(st)
+        return self._emit_many([st])[0]
 
-    @torch.inference_mode()
-    def _emit(self, st: FeatureState) -> torch.Tensor:
-        a, b = st.next_frame, self._computable_until(st)
-        if b <= a:
-            return torch.zeros(self.n_feat, 0, device=self.device)
-
+    def _window(self, st: FeatureState, a: int, b: int) -> np.ndarray:
+        """Audio needed for frames [a, b) plus a margin on the left; zeros where we have none."""
         seg_start = (a - _MARGIN) * self.hop
         seg_end = (b - 1) * self.hop + self.half
         seg = np.zeros(seg_end - seg_start, dtype=np.float32)
@@ -99,15 +104,34 @@ class StreamingFeaturizer:
         hi = min(seg_end, st.audio_start + st.audio.size)
         if hi > lo:
             seg[lo - seg_start: hi - seg_start] = st.audio[lo - st.audio_start: hi - st.audio_start]
+        return seg
 
-        x = torch.from_numpy(seg).to(self.device).unsqueeze(0)
-        feats, _ = self.pre(input_signal=x, length=torch.tensor([x.shape[1]], device=self.device))
-        out = feats[0, :, _MARGIN: _MARGIN + (b - a)].clone()
+    @torch.inference_mode()
+    def _emit_many(self, sts: list[FeatureState]) -> list[torch.Tensor]:
+        empty = torch.zeros(self.n_feat, 0, device=self.device)
+        out: list[torch.Tensor] = [empty] * len(sts)
+        todo = []  # (index, a, b, window)
+        for i, st in enumerate(sts):
+            a, b = st.next_frame, self._computable_until(st)
+            if b > a:
+                todo.append((i, a, b, self._window(st, a, b)))
+        if not todo:
+            return out
 
-        st.next_frame = b
-        # keep only the audio still needed by future frames
-        keep_from = max(0, (b - _MARGIN) * self.hop - self.half)
-        if keep_from > st.audio_start:
-            st.audio = st.audio[keep_from - st.audio_start:]
-            st.audio_start = keep_from
+        width = max(w.size for *_, w in todo)
+        x = np.zeros((len(todo), width), dtype=np.float32)
+        for k, (*_, w) in enumerate(todo):
+            x[k, : w.size] = w
+        lengths = torch.tensor([w.size for *_, w in todo], device=self.device)
+        feats, _ = self.pre(input_signal=torch.from_numpy(x).to(self.device), length=lengths)
+
+        for k, (i, a, b, _) in enumerate(todo):
+            st = sts[i]
+            out[i] = feats[k, :, _MARGIN: _MARGIN + (b - a)]  # a view; ModelRunner.add_frames copies it
+            st.next_frame = b
+            # keep only the audio still needed by future frames
+            keep_from = max(0, (b - _MARGIN) * self.hop - self.half)
+            if keep_from > st.audio_start:
+                st.audio = st.audio[keep_from - st.audio_start:]
+                st.audio_start = keep_from
         return out

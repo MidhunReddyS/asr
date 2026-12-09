@@ -49,14 +49,17 @@ async def _load_models() -> None:
         state.models = await asyncio.to_thread(
             load_all, settings.asr_model, settings.eou_model, settings.device, list(settings.asr_att_context)
         )
-        engine = Engine(state.models, precision=settings.precision)
+        engine = Engine(state.models, precision=settings.precision, cuda_graphs=settings.cuda_graphs,
+                        max_batch=settings.max_batch)
+        await asyncio.to_thread(engine.warm_up, min(settings.max_batch, settings.max_sessions))
         scheduler = Scheduler(engine, max_streams=settings.max_sessions,
                               max_backlog_seconds=settings.max_backlog_seconds, sample_rate=engine.sample_rate,
                               max_batch=settings.max_batch)
         scheduler.start()
         state.engine, state.scheduler = engine, scheduler
-        log.info("Models ready on %s (%s); accepting up to %d streams, batches of up to %d", state.models.device,
-                 settings.precision, settings.max_sessions, settings.max_batch)
+        log.info("Models ready on %s (%s, CUDA graphs %s); accepting up to %d streams, batches of up to %d",
+                 state.models.device, settings.precision, "on" if engine.cuda_graphs else "off",
+                 settings.max_sessions, settings.max_batch)
     except Exception as e:  # noqa: BLE001 - surface any load failure through /ready
         state.load_error = f"{type(e).__name__}: {e}"
         log.exception("Model loading failed")
@@ -93,12 +96,39 @@ async def ready() -> JSONResponse:
         "error": state.load_error,
     }
     if sch is not None:
-        body["streams"] = {**sch.stats.snapshot(), "max": sch.max_streams, "max_batch": sch.max_batch,
-                           "precision": settings.precision}
+        body["streams"] = _stream_stats(sch)
     if m is not None:
         body["asr"] = m.asr_info.as_dict()
         body["eou"] = m.eou_info.as_dict()
     return JSONResponse(body, status_code=200 if sch is not None else 503)
+
+
+def _stream_stats(sch: Scheduler) -> dict:
+    return {**sch.stats.snapshot(step_seconds=getattr(state.engine, "step_seconds", 0.16)),
+            "max": sch.max_streams, "max_batch": sch.max_batch, "precision": settings.precision,
+            "cuda_graphs": bool(getattr(state.engine, "cuda_graphs", False))}
+
+
+def _gpu_stats() -> Optional[dict]:
+    m = state.models
+    if m is None or not str(m.device).startswith("cuda"):
+        return None
+    import torch  # loaded with the models
+
+    free, total = torch.cuda.mem_get_info(m.device)
+    mb = lambda b: round(b / 2**20)  # noqa: E731
+    return {"name": torch.cuda.get_device_name(m.device), "used_mb": mb(total - free), "total_mb": mb(total),
+            "allocated_mb": mb(torch.cuda.memory_allocated(m.device)),
+            "reserved_mb": mb(torch.cuda.memory_reserved(m.device))}
+
+
+@app.get("/stats")
+async def stats() -> JSONResponse:
+    """Live load metrics for the demo page and bench/load_test.py (polled about once a second)."""
+    sch = state.scheduler
+    if sch is None:
+        return JSONResponse({"ready": False, "error": state.load_error}, status_code=503)
+    return JSONResponse({"ready": True, "streams": _stream_stats(sch), "gpu": _gpu_stats()})
 
 
 # ---- /debug/stream (Phase 2; development only) ----------------------------------------------------

@@ -46,15 +46,17 @@ class Tick:
 
 
 class Engine:
-    def __init__(self, models, precision: str = "fp32"):
+    def __init__(self, models, precision: str = "fp32", cuda_graphs: bool = False, max_batch: int = 64):
         asr_cfg, eou_cfg = models.asr.cfg.preprocessor, models.eou.cfg.preprocessor
         diff = [k for k in _FEATURE_KEYS if str(asr_cfg.get(k)) != str(eou_cfg.get(k))]
         if diff:
             raise ValueError(f"ASR and EOU models need identical features to share them; differ in {diff}")
+        self.models = models
         self.featurizer = StreamingFeaturizer(models.asr.preprocessor, asr_cfg, models.device)
         self.precision = precision
-        self.asr = ModelRunner(models.asr, precision=precision)
-        self.eou = ModelRunner(models.eou, watch_token="<EOU>", precision=precision)
+        self.asr = ModelRunner(models.asr, precision=precision, cuda_graphs=cuda_graphs, max_batch=max_batch)
+        self.eou = ModelRunner(models.eou, watch_token="<EOU>", precision=precision, cuda_graphs=cuda_graphs,
+                               max_batch=max_batch)
         if self.asr.shape != self.eou.shape:
             raise ValueError(f"step shapes differ: asr={self.asr.shape} eou={self.eou.shape}; "
                              "run Nemotron with att_context [70,1]")
@@ -64,14 +66,34 @@ class Engine:
         self.asr_tokenizer = models.asr.tokenizer
         self.sample_rate = self.featurizer.sample_rate
         self.frame_seconds = models.asr_info.window_stride_s * models.asr_info.subsampling_factor
+        # Audio per steady-state model step (160 ms): a stream needs one step per this much audio.
+        self.step_seconds = self.asr.shape.shift * models.asr_info.window_stride_s
         # Vocabulary facts for the TurnManager (openflux.turn.Vocab).
         pieces = list(models.asr.tokenizer.vocab)
         self._word_start = [p.startswith("▁") for p in pieces]
         # Sentence punctuation only (Nemotron: , . ? ! : .. ...). Apostrophes/dashes/$% belong to words.
         self._punct = [bool(p.lstrip("▁")) and all(c in ".,?!:;" for c in p.lstrip("▁")) for p in pieces]
 
+    @property
+    def cuda_graphs(self) -> bool:
+        """True while the encoders run as CUDA graphs (off if disabled or a capture failed)."""
+        return self.asr.graph_buckets is not None and self.eou.graph_buckets is not None
+
+    def warm_up(self, up_to: int) -> None:
+        """One-time GPU setup for batches of up to `up_to` streams (decoder graphs, and the encoder
+        CUDA graphs if enabled). Call before serving: otherwise the first time a batch grows,
+        that round stalls for about a second."""
+        self.asr.warm_up(up_to)
+        self.eou.warm_up(up_to)
+
     def new_stream(self) -> "Stream":
         return Stream(self)
+
+    def ingest_streams(self, streams: list["Stream"], pcms: list[np.ndarray]) -> None:
+        """`Stream.ingest` for many streams: one batched feature call for all of them."""
+        frames = self.featurizer.push_many([(s.feat, p) for s, p in zip(streams, pcms)])
+        for s, f in zip(streams, frames):
+            s._add(f)
 
     def step_streams(self, streams: list["Stream"]) -> list[Union[Tick, Exception]]:
         """One step for every stream (each must be ready()), batched per model. A stream whose

@@ -59,8 +59,82 @@ class _Shape:
 _DTYPES = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}
 
 
+def graph_buckets(max_batch: int) -> list[int]:
+    """Batch sizes we capture CUDA graphs for (1, 2, 4, 8, then every 8, then max_batch); a batch
+    is padded up to the next one."""
+    return [b for b in (1, 2, 4, 8) if b < max_batch] + list(range(16, max_batch, 8)) + [max_batch]
+
+
+_GRAPH_POOLS: dict = {}
+_SIDE_STREAMS: dict = {}
+
+
+def _side_stream(device):
+    """One warm-up stream per device: the allocator caches blocks per stream, so a new stream
+    for every capture would keep its warm-up memory around for good."""
+    key = str(device)
+    if key not in _SIDE_STREAMS:
+        _SIDE_STREAMS[key] = torch.cuda.Stream(device)
+    return _SIDE_STREAMS[key]
+
+
+def _graph_pool(device):
+    """One memory pool shared by every encoder graph on a device (both models, all batch sizes),
+    so their working memory is the largest graph's, not the sum. Safe because graphs never run
+    concurrently (one scheduler thread) and every graph's output is used, or copied, before the
+    next replay (`_EncoderGraph.run`)."""
+    key = str(device)
+    if key not in _GRAPH_POOLS:
+        _GRAPH_POOLS[key] = torch.cuda.graph_pool_handle()
+    return _GRAPH_POOLS[key]
+
+
+class _EncoderGraph:
+    """One steady-state encoder step (fixed input length) for a fixed batch size, captured as a
+    CUDA graph. The encoder is launch-bound at our batch sizes, so replaying the whole step as
+    one graph saves most of its time (Phase 4). Rows past the real batch are padding: they hold
+    old values, which is fine because rows never mix."""
+
+    def __init__(self, encoder, bucket: int, n_feat: int, n_in: int, drop_extra: int, device):
+        self.encoder, self.drop_extra = encoder, drop_extra
+        c1, c2, c3 = encoder.get_initial_cache_state(batch_size=bucket)
+        self.x = torch.zeros(bucket, n_feat, n_in, device=device)
+        self.x_len = torch.full((bucket,), n_in, dtype=torch.long, device=device)
+        self.c1, self.c2, self.c3 = c1.clone(), c2.clone(), c3.clone()
+        side = _side_stream(device)
+        side.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(side):  # warm-up outside the graph (cuDNN/cuBLAS choose kernels here)
+            for _ in range(3):
+                self._call()
+        torch.cuda.current_stream(device).wait_stream(side)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, pool=_graph_pool(device)):
+            self.out = self._call()
+        torch.cuda.empty_cache()  # give back the warm-up's memory
+
+    def _call(self):
+        return self.encoder.cache_aware_stream_step(
+            processed_signal=self.x, processed_signal_length=self.x_len, cache_last_channel=self.c1,
+            cache_last_time=self.c2, cache_last_channel_len=self.c3, keep_all_outputs=False,
+            drop_extra_pre_encoded=self.drop_extra)
+
+    def run(self, x, c1, c2, c3):
+        """Same result as the eager step for the first len(x) rows. The returned caches are copies
+        (the graph's own buffers are overwritten by the next replay); enc/enc_len are not, so use
+        them before the next replay."""
+        b = x.shape[0]
+        self.x[:b].copy_(x)
+        self.c1[:, :b].copy_(c1)
+        self.c2[:, :b].copy_(c2)
+        self.c3[:b].copy_(c3)
+        self.graph.replay()
+        enc, enc_len, o1, o2, o3 = self.out
+        return enc[:b], enc_len[:b], o1[:, :b].clone(), o2[:, :b].clone(), o3[:b].clone()
+
+
 class ModelRunner:
-    def __init__(self, model, watch_token: Optional[str] = None, precision: str = "fp32"):
+    def __init__(self, model, watch_token: Optional[str] = None, precision: str = "fp32",
+                 cuda_graphs: bool = False, max_batch: int = 64):
         if precision not in _DTYPES:
             raise ValueError(f"precision must be one of {sorted(_DTYPES)}, got {precision!r}")
         self.model = model
@@ -81,6 +155,16 @@ class ModelRunner:
         self.decoder = getattr(getattr(model.decoding, "decoding", None), "decoding_computer", None)
         if self.decoder is None or not getattr(self.decoder, "preserve_alignments", True):
             raise ValueError("need greedy_batch RNNT decoding (label looping) with preserve_alignments=True")
+        # NeMo pre-allocates the CUDA-graph decoder's buffers (alignment logits included) for 375
+        # encoder frames x max symbols per batch row: ~0.5 GB for Nemotron at 32 streams. Our steps
+        # have at most a few frames; a longer input only re-captures once (need_reinit).
+        if hasattr(self.decoder, "INITIAL_MAX_TIME"):
+            self.decoder.INITIAL_MAX_TIME = 8
+        # CUDA graphs for the steady-state encoder step (fp32 on CUDA only), one per batch-size
+        # bucket, captured the first time a bucket is needed. None = disabled or capture failed.
+        use = cuda_graphs and precision == "fp32" and self.device.type == "cuda"
+        self.graph_buckets: Optional[list[int]] = graph_buckets(max_batch) if use else None
+        self._graphs: dict[int, _EncoderGraph] = {}
 
     # ---- state -------------------------------------------------------------------------------
     def new_state(self) -> ModelStreamState:
@@ -155,17 +239,22 @@ class ModelRunner:
             xs.append(chunk if first else torch.cat([st.pre_cache, chunk], dim=1))
         x = torch.stack(xs)  # [B, n_feat, T]
         b = len(sts)
+        # caches: [layers, B, ...] for the two tensors, [B] for the lengths
+        c1 = torch.cat([st.cache_last_channel for st in sts], dim=1)
+        c2 = torch.cat([st.cache_last_time for st in sts], dim=1)
+        c3 = torch.cat([st.cache_last_channel_len for st in sts], dim=0)
+        graph = None if first or final else self._graph_for(b, x.shape[2])
         with self._autocast():
-            enc, enc_len, c1, c2, c3 = self.model.encoder.cache_aware_stream_step(
-                processed_signal=x,
-                processed_signal_length=torch.full((b,), x.shape[2], dtype=torch.long, device=self.device),
-                # caches: [layers, B, ...] for the two tensors, [B] for the lengths
-                cache_last_channel=torch.cat([st.cache_last_channel for st in sts], dim=1),
-                cache_last_time=torch.cat([st.cache_last_time for st in sts], dim=1),
-                cache_last_channel_len=torch.cat([st.cache_last_channel_len for st in sts], dim=0),
-                keep_all_outputs=final,
-                drop_extra_pre_encoded=0 if first else self.shape.drop_extra,
-            )
+            if graph is not None:
+                enc, enc_len, c1, c2, c3 = graph.run(x, c1, c2, c3)
+            else:
+                enc, enc_len, c1, c2, c3 = self.model.encoder.cache_aware_stream_step(
+                    processed_signal=x,
+                    processed_signal_length=torch.full((b,), x.shape[2], dtype=torch.long, device=self.device),
+                    cache_last_channel=c1, cache_last_time=c2, cache_last_channel_len=c3,
+                    keep_all_outputs=final,
+                    drop_extra_pre_encoded=0 if first else self.shape.drop_extra,
+                )
             prev = [st.dec for st in sts]
             merged = self.decoder.merge_to_batched_state(prev) if any(d is not None for d in prev) else None
             if merged is not None:
@@ -186,6 +275,45 @@ class ModelRunner:
             st.dec = dec
             st.frames_out += int(n_frames[k])
         return outs
+
+    def _graph_for(self, b: int, n_in: int) -> Optional[_EncoderGraph]:
+        """The captured graph for a steady-state batch of b streams (captured now if needed)."""
+        if self.graph_buckets is None:
+            return None
+        bucket = next((k for k in self.graph_buckets if k >= b), None)
+        if bucket is None:
+            return None
+        g = self._graphs.get(bucket)
+        if g is None:
+            try:
+                g = _EncoderGraph(self.model.encoder, bucket, self.n_feat, n_in, self.shape.drop_extra, self.device)
+            except Exception:  # noqa: BLE001 - fall back to the eager encoder for good
+                log.exception("CUDA graph capture failed for batch %d; using the eager encoder", bucket)
+                self.graph_buckets = None
+                self._graphs.clear()
+                return None
+            self._graphs[bucket] = g
+        return g
+
+    def warm_up(self, up_to: int) -> None:
+        """Do the one-time GPU setup for batches of up to `up_to` streams now (server start), so
+        live rounds never pay for it:
+        - NeMo's CUDA-graph RNNT decoder re-captures its graphs (~0.8 s per model on the dev
+          laptop) whenever a batch is LARGER than any before; run it once at the largest size.
+        - capture our encoder graphs for every bucket up to `up_to` (if enabled)."""
+        up_to = max(1, up_to)
+        with torch.inference_mode():
+            d_model = int(self.model.cfg.encoder.d_model)
+            enc = torch.zeros(up_to, d_model, 2, device=self.device)
+            self.decoder(x=enc.transpose(1, 2), out_len=torch.full((up_to,), 2, device=self.device),
+                         prev_batched_state=None)
+            if self.graph_buckets is None:
+                return
+            n_in = self.shape.pre_cache + self.shape.shift
+            for k in self.graph_buckets:
+                self._graph_for(k, n_in)
+                if k >= up_to:
+                    break
 
     def _collect(self, hyps, ali, enc_len: torch.Tensor, frame0s: list[int]):
         """Split batched decoder output into one StepOutput per stream.

@@ -59,3 +59,27 @@ def test_audio_buffer_stays_bounded(setup):
     for i in range(0, len(audio), 2560):
         fz.push(st, audio[i: i + 2560])
     assert st.audio.size < 2560 + 1024
+
+
+def test_push_many_matches_one_stream_at_a_time(setup):
+    """Batched features (one preprocessor call, windows of different lengths) == per-stream."""
+    pre, audio, _ = setup
+    fz = StreamingFeaturizer(pre, CFG, device="cpu")
+    # Streams start at different offsets and get different packet sizes, so their windows differ.
+    starts, packets = [0, 1234, 5000, 160 * 37], [2560, 1000, 2560, 333]
+    solo_sts = [fz.new_state() for _ in starts]
+    batch_sts = [fz.new_state() for _ in starts]
+    solo = [[] for _ in starts]
+    batch = [[] for _ in starts]
+    for r in range(40):
+        items = []
+        for k, (s0, p) in enumerate(zip(starts, packets)):
+            chunk = audio[s0 + r * p: s0 + (r + 1) * p]
+            solo[k].append(fz.push(solo_sts[k], chunk))
+            items.append((batch_sts[k], chunk))
+        for k, frames in enumerate(fz.push_many(items)):
+            batch[k].append(frames)
+    for k in range(len(starts)):
+        a, b = torch.cat(solo[k], dim=1), torch.cat(batch[k], dim=1)
+        assert a.shape == b.shape and a.shape[1] > 0
+        assert torch.allclose(a, b, atol=1e-5), (k, (a - b).abs().max())

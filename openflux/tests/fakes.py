@@ -76,6 +76,17 @@ class FakeEngine:
         self.log: list[tuple[int, int]] = []  # (stream id, token) in global step order
         self.batch_sizes: list[int] = []  # size of every step_streams() call
         self.fail_batch_on: set[int] = set()  # a token here makes the whole batched call raise
+        self.ingest_sizes: list[int] = []  # size of every ingest_streams() call
+        self.fail_ingest = False  # make the next ingest_streams() call raise
+
+    def ingest_streams(self, streams: list[FakeStream], pcms: list) -> None:
+        """Like Engine.ingest_streams: one batched feature call for many streams."""
+        self.ingest_sizes.append(len(streams))
+        if self.fail_ingest:
+            self.fail_ingest = False
+            raise RuntimeError("CUDA error in the batched feature call (fake)")
+        for s, p in zip(streams, pcms):
+            s.ingest(p)
 
     def new_stream(self) -> FakeStream:
         return FakeStream(self)

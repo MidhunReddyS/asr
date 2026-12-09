@@ -67,3 +67,23 @@ def test_ready_reports_stream_stats(client):
     body = client.get("/ready").json()
     assert body["ready"] is True
     assert body["streams"]["max"] == 1
+
+
+def test_stats_endpoint_reports_recent_load(client):
+    with client.websocket_connect("/debug/stream") as ws:
+        ws.send_bytes(audio_for([1, 2, 3, 4]))
+        ws.send_text(json.dumps({"type": "CloseStream"}))
+        _drain(ws)
+    body = client.get("/stats").json()
+    st = body["streams"]
+    assert body["ready"] is True and body["gpu"] is None  # fake engine: no GPU
+    assert st["steps"] == 4 and st["max"] == 1
+    assert st["recent_p95_round_ms"] >= st["recent_p50_round_ms"] >= 0
+    assert 0 <= st["busy"] <= 1 and st["audio_x_realtime"] > 0
+    assert st["round_budget_ms"] == 160.0
+
+
+def test_stats_not_ready_without_models(monkeypatch, client):
+    monkeypatch.setattr(appmod.state, "scheduler", None)
+    r = client.get("/stats")
+    assert r.status_code == 503 and r.json()["ready"] is False

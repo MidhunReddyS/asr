@@ -60,7 +60,7 @@ def test_concurrent_sessions_each_get_their_own_tokens_in_order():
 
 
 def test_long_backlog_does_not_starve_other_streams():
-    eng = FakeEngine()
+    eng = FakeEngine(step_delay=0.005)  # rounds take time, so both streams are in before many steps
     sch = make(eng)
 
     async def main():
@@ -193,7 +193,7 @@ def test_max_batch_splits_a_round_into_several_batches():
 
 
 def test_failed_batch_call_closes_that_batch_only():
-    eng = FakeEngine()
+    eng = FakeEngine(step_delay=0.02)  # slow steps: b can lag a by at most one step
     eng.fail_batch_on = {666}
     sch = make(eng, max_batch=2)
 
@@ -216,5 +216,55 @@ def test_failed_batch_call_closes_that_batch_only():
         assert tb in ([5, 6], [5, 6, 7])  # b stops where the shared batch failed
         assert ec == [] and tc == [7, 8]
         assert sch.stats.errors == 2 and sch.stats.active_streams == 0
+    finally:
+        sch.stop()
+
+
+def test_new_audio_of_many_streams_is_ingested_in_one_call():
+    eng = FakeEngine(step_delay=0.02)  # slow steps: audio of all streams piles up between rounds
+    sch = make(eng)
+
+    async def main():
+        ss = [Session(sch) for _ in range(4)]
+        for k, s in enumerate(ss):
+            s.send_audio(audio_for([k + 1] * 3))
+        await asyncio.sleep(0.03)  # the scheduler is now busy stepping; new audio piles up meanwhile
+        for k, s in enumerate(ss):
+            s.send_audio(audio_for([k + 1] * 3))
+            s.finish()
+        return await asyncio.gather(*(collect(s) for s in ss))
+
+    try:
+        res = asyncio.run(main())
+        assert [r for r in res] == [([k + 1] * 6, []) for k in range(4)]
+        assert max(eng.ingest_sizes) == 4  # all four streams' audio went in together
+    finally:
+        sch.stop()
+
+
+def test_failed_batched_ingest_closes_those_streams_only():
+    eng = FakeEngine()
+    sch = make(eng)
+
+    async def main():
+        await asyncio.sleep(0.05)
+        eng.fail_ingest = True
+        a, b = Session(sch), Session(sch)
+        a.send_audio(audio_for([1, 2]))
+        b.send_audio(audio_for([3, 4]))
+        a.finish()
+        b.finish()
+        ra, rb = await asyncio.gather(collect(a), collect(b))
+        c = Session(sch)
+        c.send_audio(audio_for([5, 6]))
+        c.finish()
+        return ra, rb, await collect(c)
+
+    try:
+        (ta, ea), (tb, eb), (tc, ec) = asyncio.run(main())
+        # a and b were in the failed feature call (or one of them ingested alone, before the other)
+        assert "INTERNAL" in ea + eb
+        assert ec == [] and tc == [5, 6]
+        assert sch.stats.active_streams == 0
     finally:
         sch.stop()

@@ -51,6 +51,33 @@
   #log div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .ev-StartOfTurn { color: var(--accent); } .ev-EndOfTurn { color: var(--ok); }
   .ev-EagerEndOfTurn { color: var(--warn); } .ev-TurnResumed { color: var(--bad); }
+
+  .metrics { margin-top: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .metrics-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .note { font-size: 12px; color: var(--muted); }
+  .group { font-size: 12px; color: var(--muted); margin: 12px 0 6px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+  .tile { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .tile .k { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 6px; }
+  .tile .v { font-size: 22px; font-weight: 600; margin: 2px 0; font-variant-numeric: tabular-nums; }
+  .tile .s { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .status-pill { font-size: 11px; padding: 0 6px; border-radius: 8px; }
+  .status-pill.ok { color: var(--ok); } .status-pill.ok::before { content: "● "; }
+  .status-pill.warn { color: var(--warn); } .status-pill.warn::before { content: "▲ "; }
+  .status-pill.bad { color: var(--bad); } .status-pill.bad::before { content: "■ "; }
+  .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 12px; }
+  @media (max-width: 760px) { .charts { grid-template-columns: 1fr; } }
+  figure { margin: 0; position: relative; }
+  figcaption { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  figure svg { width: 100%; height: 110px; display: block; }
+  svg .grid { stroke: var(--line); stroke-width: 1; }
+  svg .axis { fill: var(--muted); font-size: 10px; }
+  svg .budget { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; }
+  svg .series { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  svg .cross { stroke: var(--muted); stroke-width: 1; }
+  svg .hover circle { fill: var(--accent); stroke: var(--panel); stroke-width: 2; }
+  .tip { position: absolute; top: 18px; right: 8px; font-size: 11px; background: var(--panel);
+         border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; pointer-events: none; }
 </style>
 </head>
 <body>
@@ -78,6 +105,47 @@
     </div>
   </div>
 
+  <div class="metrics">
+    <div class="metrics-head">
+      <h2>Live metrics</h2>
+      <span class="note" id="m-server-note">Connecting to server…</span>
+    </div>
+    <div class="group">This connection (measured in the browser)</div>
+    <div class="tiles">
+      <div class="tile" title="Audio sent so far minus the end of the audio the latest event covers: 160 ms chunking + queue + GPU + network. The model labels its 80 ms frames up to 60 ms ahead of the audio that produced them, so this reads about 60 ms low and can be negative">
+        <div class="k">Processing lag (p50)</div><div class="v" id="m-proc">–</div><div class="s" id="m-proc-sub">speak to measure</div></div>
+      <div class="tile" title="How long after a word ends it first shows up in a transcript">
+        <div class="k">Word lag (p50)</div><div class="v" id="m-word">–</div><div class="s" id="m-word-sub">speak to measure</div></div>
+      <div class="tile" title="Time from the end of the last word to EndOfTurn (includes the hold time set by eot_threshold)">
+        <div class="k">End of turn (last)</div><div class="v" id="m-eot">–</div><div class="s" id="m-eot-sub">after the last word</div></div>
+      <div class="tile"><div class="k">Audio sent</div><div class="v" id="m-sent">0.0 s</div><div class="s">this connection</div></div>
+    </div>
+    <div class="group">Server (all connections)</div>
+    <div class="tiles">
+      <div class="tile" title="Open streams / OPENFLUX_MAX_SESSIONS">
+        <div class="k">Streams</div><div class="v" id="m-streams">–</div><div class="s" id="m-streams-sub"></div></div>
+      <div class="tile" title="One round = one 160 ms step for every live stream. Streams keep up while rounds take less than 160 ms">
+        <div class="k">Round time (p95) <span class="status-pill" id="m-round-status"></span></div>
+        <div class="v" id="m-round">–</div><div class="s" id="m-round-sub"></div></div>
+      <div class="tile" title="Share of time the scheduler spent in rounds. Streams arrive at different moments, so under load it steps small batches back to back: 100% does not mean full. Round time against the 160 ms budget shows the real headroom">
+        <div class="k">Scheduler active</div><div class="v" id="m-busy">–</div><div class="s" id="m-busy-sub"></div></div>
+      <div class="tile"><div class="k">GPU memory</div><div class="v" id="m-gpu">–</div><div class="s" id="m-gpu-sub"></div></div>
+      <div class="tile"><div class="k">Problems</div><div class="v" id="m-probs">–</div><div class="s" id="m-probs-sub"></div></div>
+    </div>
+    <div class="charts">
+      <figure>
+        <figcaption>Server round time, p95 (ms)</figcaption>
+        <svg id="chart-round" role="img"></svg>
+        <div class="tip" id="tip-round" hidden></div>
+      </figure>
+      <figure>
+        <figcaption>Processing lag, this connection (ms)</figcaption>
+        <svg id="chart-lag" role="img"></svg>
+        <div class="tip" id="tip-lag" hidden></div>
+      </figure>
+    </div>
+  </div>
+
   <div class="grid">
     <section>
       <h2>Turns</h2>
@@ -89,6 +157,7 @@
     </section>
   </div>
 </main>
+<script src="/client/metrics.js"></script>
 <script src="/client/app.js"></script>
 </body>
 </html>

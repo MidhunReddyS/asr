@@ -2,7 +2,7 @@
 
 Sessions (asyncio side) only put audio into a per-stream inbox; this thread does all
 model work. Each round it (1) moves new audio from every inbox into its stream (features
-only), then (2) gives every stream with a step ready exactly ONE model step, all of them
+only; one batched feature call for all streams), then (2) gives every stream with a step ready exactly ONE model step, all of them
 together as one batch per model (Phase 4; at most `max_batch` streams per batch). One
 step per stream per round means a stream with a long backlog can't starve the others.
 
@@ -10,8 +10,8 @@ There is no fixed tick: a round starts as soon as the previous one ends. Under l
 streams gather audio while a batch runs, so the next round's batch fills up by itself.
 
 Errors: a stream whose own output is bad gets INTERNAL and is closed; the rest of its
-batch carries on. If the batched GPU call itself fails, every stream in that batch is
-closed with INTERNAL, since their states may be half-updated.
+batch carries on. If a batched GPU call itself fails (features or model step), every
+stream in that batch is closed with INTERNAL, since their states may be half-updated.
 
 Kept free of torch/NeMo imports: the engine is passed in (any object with `new_stream()`
 and `step_streams(streams)`), so scheduling logic is unit-tested with a fake engine.
@@ -68,6 +68,23 @@ class _Slot:
     cancelled: bool = False
 
 
+def _pct(xs: list[float], q: float) -> float:
+    """q-th percentile (nearest rank) of xs; 0 if empty."""
+    if not xs:
+        return 0.0
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, max(0, math.ceil(q / 100 * len(xs)) - 1))]
+
+
+def _copy(d: deque) -> list:
+    for _ in range(3):  # another thread may append while we copy
+        try:
+            return list(d)
+        except RuntimeError:
+            continue
+    return []
+
+
 @dataclass
 class SchedulerStats:
     active_streams: int = 0
@@ -78,32 +95,44 @@ class SchedulerStats:
     rejected_full: int = 0
     dropped_lagging: int = 0
     errors: int = 0
-    # Recent batches as (seconds, size). Appended by the scheduler thread only; read via snapshot().
-    recent: deque = field(default_factory=lambda: deque(maxlen=500))
+    # Recent batches as (end time, seconds, size) and recent busy rounds as (end time, seconds,
+    # streams stepped). Appended by the scheduler thread only; read via snapshot().
+    recent: deque = field(default_factory=lambda: deque(maxlen=2000))
+    recent_rounds: deque = field(default_factory=lambda: deque(maxlen=2000))
 
     @property
     def mean_batch_ms(self) -> float:
         return 1000 * self.step_seconds / self.batches if self.batches else 0.0
 
-    def snapshot(self) -> dict:
-        """Summary for /ready. Safe from any thread."""
-        for _ in range(3):  # the deque may change while we copy it
-            try:
-                recent = list(self.recent)
-                break
-            except RuntimeError:
-                continue
-        else:
-            recent = []
-        times = sorted(t for t, _ in recent)
-        p95 = times[min(len(times) - 1, math.ceil(0.95 * len(times)) - 1)] if times else 0.0
+    def snapshot(self, window: float = 5.0, step_seconds: float = 0.16) -> dict:
+        """Summary for /ready and /stats. Safe from any thread. `recent_*` cover the last
+        `window` seconds. A round = ingest + one step for every ready stream; a stream keeps up
+        in real time while rounds take less than one step of audio (`step_seconds`)."""
+        now = time.perf_counter()
+        batches = [b for b in _copy(self.recent) if b[0] >= now - window]
+        rounds = [r for r in _copy(self.recent_rounds) if r[0] >= now - window]
+        bt = [1000 * t for _, t, _ in batches]
+        rt = [1000 * t for _, t, _ in rounds]
+        busy = sum(t for _, t, _ in rounds)
+        steps = sum(n for _, _, n in rounds)
         return {
             "active": self.active_streams,
             "steps": self.steps,
             "batches": self.batches,
             "mean_batch_ms": round(self.mean_batch_ms, 1),
-            "recent_p95_batch_ms": round(1000 * p95, 1),
-            "recent_mean_batch_size": round(sum(n for _, n in recent) / len(recent), 1) if recent else 0.0,
+            "window_s": window,
+            "recent_p50_batch_ms": round(_pct(bt, 50), 1),
+            "recent_p95_batch_ms": round(_pct(bt, 95), 1),
+            "recent_mean_batch_size": round(sum(n for *_, n in batches) / len(batches), 1) if batches else 0.0,
+            "recent_p50_round_ms": round(_pct(rt, 50), 1),
+            "recent_p95_round_ms": round(_pct(rt, 95), 1),
+            "recent_max_round_ms": round(max(rt), 1) if rt else 0.0,
+            # Share of the window spent in rounds. Not "how full": streams at different phases are
+            # stepped in back-to-back small batches, so this reaches 1.0 long before rounds get slow.
+            "busy": round(min(1.0, busy / window), 3),
+            # Seconds of audio processed per second (about the number of streams receiving audio).
+            "audio_x_realtime": round(steps * step_seconds / window, 2),
+            "round_budget_ms": round(1000 * step_seconds, 1),
             "rejected_full": self.rejected_full,
             "dropped_lagging": self.dropped_lagging,
             "errors": self.errors,
@@ -198,16 +227,57 @@ class Scheduler:
         slot.emit(ClosedEvent())
         self._remove(slot)
 
-    def _ingest(self, slot: _Slot) -> None:
+    def _take_inbox(self, slot: _Slot) -> tuple[Optional[np.ndarray], bool]:
+        """New audio for one stream (None if there is none), and whether its input is closed."""
         with self._lock:
             packets = list(slot.inbox)
             slot.inbox.clear()
             slot.inbox_samples = 0
             close = slot.close_requested
-        if packets:
-            slot.stream.ingest(packets[0] if len(packets) == 1 else np.concatenate(packets))
-        if close:
-            slot.stream.close_input()
+        pcm = (packets[0] if len(packets) == 1 else np.concatenate(packets)) if packets else None
+        return pcm, close
+
+    def _ingest_all(self, slots: list[_Slot]) -> list[_Slot]:
+        """Move every stream's new audio into it (features only): one batched feature call for
+        all of them when the engine has `ingest_streams`. Returns the streams still alive."""
+        live, todo = [], []
+        for slot in slots:
+            if slot.cancelled:
+                self._remove(slot)
+                continue
+            pcm, close = self._take_inbox(slot)
+            live.append((slot, close))
+            if pcm is not None:
+                todo.append((slot, pcm))
+        failed: set[int] = set()
+        batch_ingest = getattr(self.engine, "ingest_streams", None)
+        if batch_ingest is not None and len(todo) > 1:
+            try:
+                batch_ingest([s.stream for s, _ in todo], [p for _, p in todo])
+            except Exception as e:  # noqa: BLE001 - shared feature call failed: states may be half-updated
+                log.exception("batched ingest of %d streams failed", len(todo))
+                for slot, _ in todo:
+                    failed.add(slot.id)
+                    self._internal_error(slot, e)
+            todo = []
+        for slot, pcm in todo:
+            try:
+                slot.stream.ingest(pcm)
+            except Exception as e:  # noqa: BLE001
+                failed.add(slot.id)
+                self._internal_error(slot, e)
+        out = []
+        for slot, close in live:
+            if slot.id in failed:
+                continue
+            if close:
+                try:
+                    slot.stream.close_input()
+                except Exception as e:  # noqa: BLE001
+                    self._internal_error(slot, e)
+                    continue
+            out.append(slot)
+        return out
 
     def _run(self) -> None:
         log.info("scheduler started (max_streams=%d, max_batch=%d, max_backlog=%.1fs)", self.max_streams,
@@ -215,16 +285,20 @@ class Scheduler:
         while not self._stop.is_set():
             with self._lock:
                 slots = list(self._slots.values())
+            t0 = time.perf_counter()
             ready = []
-            for slot in slots:
+            for slot in self._ingest_all(slots):
                 try:
-                    if self._prepare(slot):
+                    if self._check(slot):
                         ready.append(slot)
                 except Exception as e:  # noqa: BLE001 - one bad stream must not kill the others
                     self._internal_error(slot, e)
             for i in range(0, len(ready), self.max_batch):
                 self._step_batch(ready[i: i + self.max_batch])
             self.stats.rounds += 1
+            if ready:
+                t1 = time.perf_counter()
+                self.stats.recent_rounds.append((t1, t1 - t0, len(ready)))
             if not ready:
                 self._wake.wait(self.idle_wait)
                 self._wake.clear()
@@ -235,12 +309,9 @@ class Scheduler:
         self.stats.errors += 1
         self._fail(slot, "INTERNAL", f"{type(e).__name__}: {e}")
 
-    def _prepare(self, slot: _Slot) -> bool:
-        """Ingest new audio for one stream. True if it has a model step ready."""
-        if slot.cancelled:
-            self._remove(slot)
-            return False
-        self._ingest(slot)
+    def _check(self, slot: _Slot) -> bool:
+        """After ingest: drop a stream that is too far behind, close a finished one. True if it
+        has a model step ready."""
         if self._backlog(slot) > self.max_backlog_seconds:
             self.stats.dropped_lagging += 1
             self._fail(slot, "TOO_FAR_BEHIND",
@@ -268,7 +339,7 @@ class Scheduler:
         st.step_seconds += dt
         st.batches += 1
         st.steps += len(batch)
-        st.recent.append((dt, len(batch)))
+        st.recent.append((t0 + dt, dt, len(batch)))
         for slot, res in zip(batch, results):
             if slot.cancelled:  # client left while its step ran; removed next round
                 continue

@@ -4,13 +4,14 @@
     python bench/batch_bench.py --sweep 1,4,8,16,32        # batched step time per batch size
     python bench/batch_bench.py --sweep 1,32 --precision bf16
 
---check runs N LibriSpeech clips (plus the turn test clips) one at a time, then all
-together with staggered starts (so streams are at different steps and the EOU model
-resets at different times inside a batch), and compares the tokens per stream.
+--check runs N LibriSpeech clips (plus the turn test clips) one at a time (fp32), then
+all together (batched features and model steps, at --precision) with staggered starts
+(so streams are at different steps and the EOU model resets at different times inside
+a batch), and compares the tokens per stream.
 
 --sweep times one round of the scheduler for B live streams: ingest 160 ms of audio
-into each (features), then one batched step of both models. A stream needs one step
-per 160 ms of audio, so B streams keep up while the round takes < 160 ms.
+into each (one batched feature call), then one batched step of both models. A stream
+needs one step per 160 ms of audio, so B streams keep up while the round takes < 160 ms.
 
 Safety: a 2026-12-09 sweep up to 128 streams crashed the dev laptop (WHEA fatal hardware
 error + HYPERVISOR_ERROR bugcheck, under WSL2 GPU passthrough). So the sweep caps this
@@ -87,14 +88,17 @@ def batched(engine: Engine, clips: list[np.ndarray], stagger: int) -> tuple[list
     sizes = []
     rnd = 0
     while not all(s.done for s in streams):
+        todo = []  # this round's audio goes in through one batched feature call, as in the scheduler
         for i, (s, a) in enumerate(zip(streams, clips)):
             if rnd < i * stagger or s.input_closed:
                 continue
             if pos[i] < len(a):
-                s.ingest(a[pos[i]: pos[i] + STEP])
+                todo.append((s, a[pos[i]: pos[i] + STEP]))
                 pos[i] += STEP
             else:
                 s.close_input()
+        if todo:
+            engine.ingest_streams([s for s, _ in todo], [a for _, a in todo])
         ready = [i for i, s in enumerate(streams) if s.ready()]
         if ready:
             sizes.append(len(ready))
@@ -108,7 +112,8 @@ def batched(engine: Engine, clips: list[np.ndarray], stagger: int) -> tuple[list
 def check(engine: Engine, ref_engine: Engine, n: int, stagger: int) -> bool:
     clips = load_clips(n)
     print(f"--check: {len(clips)} clips, {sum(len(a) for _, a in clips) / 16000:.0f}s of audio, "
-          f"stagger {stagger} rounds, precision {engine.precision} (reference: one stream at a time, "
+          f"stagger {stagger} rounds, precision {engine.precision}, CUDA graphs {engine.cuda_graphs} "
+          f"(reference: one stream at a time, "
           f"{ref_engine.precision})")
     ref = [solo(ref_engine, a) for _, a in clips]
     got_toks, got_eous, sizes = batched(engine, [a for _, a in clips], stagger)
@@ -128,7 +133,7 @@ def check(engine: Engine, ref_engine: Engine, n: int, stagger: int) -> bool:
 # ---- --sweep ---------------------------------------------------------------------------------------
 def sweep(engine: Engine, sizes: list[int], rounds: int, stop_ms: float, pause: float) -> None:
     speech = np.concatenate([a for _, a in load_clips(8)])
-    print(f"--sweep: precision {engine.precision}, {rounds} timed rounds per batch size "
+    print(f"--sweep: precision {engine.precision}, CUDA graphs {engine.cuda_graphs}, {rounds} timed rounds per batch size "
           f"(a stream keeps up while a round < 160 ms)")
     print(f"{'streams':>8} {'ingest ms':>10} {'step p50':>9} {'step p95':>9} {'round p95':>10} "
           f"{'ms/stream':>10} {'x realtime':>11} {'GPU MB':>8}")
@@ -158,8 +163,7 @@ def _sweep_one(engine: Engine, speech: np.ndarray, b: int, rounds: int) -> float
     for r in range(rounds + 5):
         sync()
         t0 = time.perf_counter()
-        for s, o in zip(streams, offs):
-            s.ingest(speech[o + r * STEP: o + (r + 1) * STEP])
+        engine.ingest_streams(streams, [speech[o + r * STEP: o + (r + 1) * STEP] for o in offs])
         sync()
         t1 = time.perf_counter()
         engine.step_streams([s for s in streams if s.ready()])
@@ -190,17 +194,22 @@ def main() -> None:
                     help="cap this process's GPU memory: fail with OOM instead of spilling into shared memory")
     ap.add_argument("--precision", default=s.precision, choices=["fp32", "bf16", "fp16"])
     ap.add_argument("--device", default=s.device)
+    ap.add_argument("--cuda-graphs", type=int, default=int(s.cuda_graphs), choices=[0, 1],
+                    help="run the encoders as CUDA graphs (the --check reference never does)")
     args = ap.parse_args()
 
     if torch.cuda.is_available():
         torch.cuda.set_per_process_memory_fraction(args.gpu_mem_fraction)
     models = load_all(s.asr_model, s.eou_model, args.device, list(s.asr_att_context))
-    engine = Engine(models, precision=args.precision)
+    sizes = [int(x) for x in args.sweep.split(",")] if args.sweep else []
+    engine = Engine(models, precision=args.precision, cuda_graphs=bool(args.cuda_graphs),
+                    max_batch=max(sizes + [args.check, 1]))
+    engine.warm_up(max(sizes + [args.check, 1]))  # as the server does at start
     ok = True
     if args.check:
         ok = check(engine, Engine(models, precision="fp32"), args.check, args.stagger)
     if args.sweep:
-        sweep(engine, [int(x) for x in args.sweep.split(",")], args.rounds, args.stop_ms, args.pause)
+        sweep(engine, sizes, args.rounds, args.stop_ms, args.pause)
     sys.exit(0 if ok else 1)
 
 

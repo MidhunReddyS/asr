@@ -103,3 +103,31 @@ def test_three_turns_with_hesitation_flux_events(engine):
     # every EndOfTurn was announced by an EagerEndOfTurn with the same transcript
     eager = [e.transcript for e in events if e.event == "EagerEndOfTurn"]
     assert all(e.transcript in eager for e in ends)
+
+
+@pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="CUDA graphs need a GPU")
+def test_cuda_graph_encoders_match_eager(engine):
+    """The CUDA-graph encoder step (Phase 4) gives exactly the eager output, alone and batched
+    (3 streams -> padded into the 4-stream graph)."""
+    graphed = Engine(engine.models, cuda_graphs=True, max_batch=8)
+    assert graphed.cuda_graphs
+    eager = [(t.asr.tokens, t.eou_emitted) for t in _run(engine, 2560)]
+    assert [(t.asr.tokens, t.eou_emitted) for t in _run(graphed, 2560)] == eager
+    assert graphed.asr._graphs, "steady-state steps should have used a graph"
+
+    audio, _ = sf.read(WAV, dtype="float32")
+    streams = [graphed.new_stream() for _ in range(3)]
+    got = [[] for _ in streams]
+    for i in range(0, len(audio) + 2560, 2560):
+        live = [s for s in streams if not s.input_closed]
+        if i < len(audio):
+            graphed.ingest_streams(live, [audio[i: i + 2560]] * len(live))
+        else:
+            for s in live:
+                s.close_input()
+        while any(s.ready() for s in streams):
+            ready = [k for k, s in enumerate(streams) if s.ready()]
+            for k, t in zip(ready, graphed.step_streams([streams[k] for k in ready])):
+                got[k].append((t.asr.tokens, t.eou_emitted))
+    for g in got:
+        assert g == eager

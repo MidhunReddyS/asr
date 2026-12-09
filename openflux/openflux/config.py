@@ -23,6 +23,9 @@ class Settings:
     precision: str = field(default_factory=lambda: _env("PRECISION", "fp32"))
     # Most streams stepped together in one batch (bigger rounds are split into several batches).
     max_batch: int = field(default_factory=lambda: int(_env("MAX_BATCH", "64")))
+    # Run the encoders' steady-state step as CUDA graphs (fp32 on CUDA only; same output, much less
+    # launch overhead). Graphs for batches up to min(MAX_BATCH, MAX_SESSIONS) are captured at start.
+    cuda_graphs: bool = field(default_factory=lambda: _env("CUDA_GRAPHS", "1") not in ("0", "false", "no"))
     # Set to 0 to start the API without models (unit tests, protocol work on a laptop).
     load_models: bool = field(default_factory=lambda: _env("LOAD_MODELS", "1") not in ("0", "false", "no"))
 
