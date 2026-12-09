@@ -6,11 +6,11 @@
 
 --check runs N LibriSpeech clips (plus the turn test clips) one at a time (fp32), then
 all together (batched features and model steps, at --precision) with staggered starts
-(so streams are at different steps and the EOU model resets at different times inside
+(so streams are at different steps and decoder resets happen at different times inside
 a batch), and compares the tokens per stream.
 
 --sweep times one round of the scheduler for B live streams: ingest 160 ms of audio
-into each (one batched feature call), then one batched step of both models. A stream
+into each (one batched feature call), then one batched STT step. A stream
 needs one step per 160 ms of audio, so B streams keep up while the round takes < 160 ms.
 
 Safety: a 2026-12-09 sweep up to 128 streams crashed the dev laptop (WHEA fatal hardware
@@ -22,6 +22,7 @@ whose round p95 is over --stop-ms, and idles between sizes. Stop other GPU work 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import io
 import os
 import statistics
@@ -38,8 +39,8 @@ import torch  # noqa: E402
 from huggingface_hub import hf_hub_download  # noqa: E402
 
 from openflux.config import Settings  # noqa: E402
-from openflux.engine.models import load_all  # noqa: E402
 from openflux.engine.stream import Engine  # noqa: E402
+from openflux.stt.base import pieces_text  # noqa: E402
 
 DATA = os.path.join(os.path.dirname(__file__), "..", "tests", "data")
 STEP = 2560  # 160 ms at 16 kHz
@@ -59,22 +60,35 @@ def load_clips(limit: int) -> list[tuple[str, np.ndarray]]:
     return clips
 
 
+def make_engine(stt_like, s, precision: str, cuda_graphs: bool, max_batch: int) -> Engine:
+    """A NeMo STT adapter (sharing `stt_like`'s loaded model) + Silero VAD, as the server runs it
+    (Smart Turn left out: it runs once per pause in a worker thread, not per round)."""
+    from openflux.engine.vad import SileroVAD
+    from openflux.stt.nemo.adapter import NemoStreamingSTT
+
+    stt = NemoStreamingSTT(stt_like.model, stt_like.model_info, stt_like.device, precision=precision,
+                           cuda_graphs=cuda_graphs, max_batch=max_batch, name=s.asr_model)
+    e = Engine(stt, vad=SileroVAD())
+    e.precision = precision
+    return e
+
+
 def sync() -> None:
     if torch.cuda.is_available():
         torch.cuda.synchronize()
 
 
 # ---- --check ---------------------------------------------------------------------------------------
-def solo(engine: Engine, audio: np.ndarray) -> tuple[list[int], int]:
+def solo(engine: Engine, audio: np.ndarray) -> tuple[list, int]:
     s = engine.new_stream()
     toks, eous = [], 0
     for i in range(0, len(audio), STEP):
         for t in s.feed(audio[i: i + STEP]):
-            toks += t.asr.tokens
-            eous += t.eou_emitted
+            toks += t.stt.pieces
+            eous += t.stt.eou
     for t in s.finish():
-        toks += t.asr.tokens
-        eous += t.eou_emitted
+        toks += t.stt.pieces
+        eous += t.stt.eou
     return toks, eous
 
 
@@ -103,8 +117,8 @@ def batched(engine: Engine, clips: list[np.ndarray], stagger: int) -> tuple[list
         if ready:
             sizes.append(len(ready))
             for i, t in zip(ready, engine.step_streams([streams[i] for i in ready])):
-                toks[i] += t.asr.tokens
-                eous[i] += t.eou_emitted
+                toks[i] += t.stt.pieces
+                eous[i] += t.stt.eou
         rnd += 1
     return toks, eous, sizes
 
@@ -118,15 +132,19 @@ def check(engine: Engine, ref_engine: Engine, n: int, stagger: int) -> bool:
     ref = [solo(ref_engine, a) for _, a in clips]
     got_toks, got_eous, sizes = batched(engine, [a for _, a in clips], stagger)
     same = 0
+    key = lambda ps: [p.text for p in ps]  # noqa: E731
+    shifted = 0  # pieces whose time moved by a frame (fp32 batched-vs-solo noise; text unaffected)
     for (name, _), (rt, re_), gt, ge in zip(clips, ref, got_toks, got_eous):
-        ok = rt == gt and re_ == ge
+        ok = key(rt) == key(gt) and re_ == ge
+        shifted += sum(a.time != b.time for a, b in zip(rt, gt))
         same += ok
         if not ok:
-            print(f"  DIFF {name}: eou {re_} vs {ge}\n    solo   : {engine.detokenize(rt)}\n"
-                  f"    batched: {engine.detokenize(gt)}")
-    wer = jiwer.wer([engine.detokenize(t) or "-" for t, _ in ref], [engine.detokenize(t) or "-" for t in got_toks])
+            print(f"  DIFF {name}: eou {re_} vs {ge}\n    solo   : {pieces_text(rt)}\n"
+                  f"    batched: {pieces_text(gt)}")
+    wer = jiwer.wer([pieces_text(t) or "-" for t, _ in ref], [pieces_text(t) or "-" for t in got_toks])
     print(f"  batch sizes: max {max(sizes)}, mean {statistics.mean(sizes):.1f}")
-    print(f"  identical tokens and EOUs: {same}/{len(clips)}; WER batched vs solo {wer * 100:.2f}%")
+    print(f"  identical text and EOUs: {same}/{len(clips)}; WER batched vs solo {wer * 100:.2f}%; "
+          f"word times shifted by a frame: {shifted}")
     return same == len(clips)
 
 
@@ -200,14 +218,16 @@ def main() -> None:
 
     if torch.cuda.is_available():
         torch.cuda.set_per_process_memory_fraction(args.gpu_mem_fraction)
-    models = load_all(s.asr_model, s.eou_model, args.device, list(s.asr_att_context))
+    from openflux.stt import load_stt
+
+    s = dataclasses.replace(s, device=args.device)
+    base = load_stt(s)
     sizes = [int(x) for x in args.sweep.split(",")] if args.sweep else []
-    engine = Engine(models, precision=args.precision, cuda_graphs=bool(args.cuda_graphs),
-                    max_batch=max(sizes + [args.check, 1]))
+    engine = make_engine(base, s, args.precision, bool(args.cuda_graphs), max(sizes + [args.check, 1]))
     engine.warm_up(max(sizes + [args.check, 1]))  # as the server does at start
     ok = True
     if args.check:
-        ok = check(engine, Engine(models, precision="fp32"), args.check, args.stagger)
+        ok = check(engine, make_engine(base, s, "fp32", False, 1), args.check, args.stagger)
     if args.sweep:
         sweep(engine, sizes, args.rounds, args.stop_ms, args.pause)
     sys.exit(0 if ok else 1)

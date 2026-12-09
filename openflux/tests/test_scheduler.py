@@ -7,7 +7,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
-from fakes import FakeEngine, audio_for  # noqa: E402
+from fakes import FakeEngine, audio_for, token_ids  # noqa: E402
 
 from openflux.scheduler import ClosedEvent, ErrorEvent, Scheduler, SchedulerFull, TickEvent  # noqa: E402
 from openflux.session import Session  # noqa: E402
@@ -27,7 +27,7 @@ async def collect(session: Session, timeout: float = 10):
     while True:
         ev = await asyncio.wait_for(session.next_event(), timeout)
         if isinstance(ev, TickEvent):
-            tokens += ev.tick.asr.tokens
+            tokens += token_ids(ev.tick)
         elif isinstance(ev, ErrorEvent):
             errors.append(ev.code)
         elif isinstance(ev, ClosedEvent):

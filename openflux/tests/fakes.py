@@ -1,9 +1,12 @@
 """Test doubles for the engine: same Stream API as openflux.engine.stream, no torch.
 
-Each 160 ms step (2560 samples) emits one token whose id is the int16 value of the
-step's first sample, so tests can encode an exact token sequence into the audio and
-check it comes back to the right session, in order. Value 0 = silence (no token),
-EOU (999) = the EOU model fires in that step (no token).
+Each 160 ms step (2560 samples) emits one word piece whose text is "w<N>", N being the int16
+value of the step's first sample, so tests can encode an exact sequence into the audio and
+check it comes back to the right session, in order. `special_tokens=True` (turn tests):
+  SILENCE (0)  = a silent step: no text; the VAD silence grows by 0.16 s per silent step
+  EOU (999)    = a silent step in which the STT model's own end-of-utterance fires
+  DONE (998)   = a silent step after which Smart Turn says "complete" (p = 0.95), delivered
+                 as a turn signal like the real engine does
 """
 
 from __future__ import annotations
@@ -13,10 +16,14 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from openflux.stt.base import Piece
+
 STEP = 2560
 SR = 16000
 SILENCE = 0
 EOU = 999
+DONE = 998
+STEP_S = 0.16
 
 
 def audio_for(tokens: list[int]) -> bytes:
@@ -24,12 +31,19 @@ def audio_for(tokens: list[int]) -> bytes:
     return np.repeat(np.array(tokens, dtype="<i2"), STEP).tobytes()
 
 
+def token_ids(tick) -> list[int]:
+    """The N of each "w<N>" piece in a tick."""
+    return [int(p.text[1:]) for p in tick.stt.pieces]
+
+
 class FakeStream:
     def __init__(self, engine: "FakeEngine"):
         self.engine = engine
         self.buf = np.zeros(0, dtype=np.float32)
         self.input_closed = False
-        self.frames = 0
+        self.t = 0.0
+        self.silence = 0.0
+        self.signal = None  # pending turn signal (Smart Turn verdict)
 
     def ingest(self, pcm: np.ndarray) -> None:
         self.buf = np.concatenate([self.buf, pcm])
@@ -48,13 +62,19 @@ class FakeStream:
         if self.engine.step_delay:
             time.sleep(self.engine.step_delay)
         self.engine.log.append((id(self), token))
-        toks = [] if token in (SILENCE, EOU) and self.engine.special_tokens else [token]
-        tick = SimpleNamespace(
-            asr=SimpleNamespace(tokens=toks, token_probs=[0.9] * len(toks), token_frames=[self.frames] * len(toks),
-                                frame_start=self.frames, n_frames=2),
-            eou_emitted=token == EOU and self.engine.special_tokens, eob_emitted=False, logp_eou=float("-inf"))
-        self.frames += 2
-        return tick
+        special = self.engine.special_tokens and token in (SILENCE, EOU, DONE)
+        start, self.t = self.t, self.t + STEP_S
+        if special:
+            pause_start = start - self.silence
+            self.silence += STEP_S
+            if token == DONE:
+                self.signal = SimpleNamespace(p_complete=0.95, pause_start=pause_start, audio_end=self.t)
+            pieces = []
+        else:
+            self.silence = 0.0
+            pieces = [Piece(text=f"w{token}", word_start=True, punct=False, time=start, prob=0.9)]
+        stt = SimpleNamespace(start=start, end=self.t, pieces=pieces, eou=special and token == EOU)
+        return SimpleNamespace(stt=stt, vad_silence_s=self.silence)
 
     @property
     def done(self) -> bool:
@@ -67,10 +87,10 @@ class FakeStream:
 
 class FakeEngine:
     sample_rate = SR
-    frame_seconds = 0.08
+    step_seconds = STEP_S
 
     def __init__(self, step_delay: float = 0.0, fail_on: tuple[int, ...] = (), special_tokens: bool = False):
-        self.special_tokens = special_tokens  # interpret SILENCE / EOU (turn tests)
+        self.special_tokens = special_tokens  # interpret SILENCE / EOU / DONE (turn tests)
         self.step_delay = step_delay
         self.fail_on = set(fail_on)
         self.log: list[tuple[int, int]] = []  # (stream id, token) in global step order
@@ -78,6 +98,7 @@ class FakeEngine:
         self.fail_batch_on: set[int] = set()  # a token here makes the whole batched call raise
         self.ingest_sizes: list[int] = []  # size of every ingest_streams() call
         self.fail_ingest = False  # make the next ingest_streams() call raise
+        self.notify = None  # set by the Scheduler
 
     def ingest_streams(self, streams: list[FakeStream], pcms: list) -> None:
         """Like Engine.ingest_streams: one batched feature call for many streams."""
@@ -104,11 +125,6 @@ class FakeEngine:
                 out.append(e)
         return out
 
-    def detokenize(self, ids: list[int]) -> str:
-        return " ".join(f"w{i}" for i in ids)
-
-    def is_word_start(self, token_id: int) -> bool:
-        return True
-
-    def is_punct(self, token_id: int) -> bool:
-        return False
+    def take_turn_signal(self, stream: FakeStream):
+        sig, stream.signal = stream.signal, None
+        return sig

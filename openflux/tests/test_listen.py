@@ -11,7 +11,7 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(__file__))
-from fakes import EOU, SILENCE, STEP, FakeEngine, audio_for  # noqa: E402
+from fakes import DONE, EOU, SILENCE, STEP, FakeEngine, audio_for  # noqa: E402
 
 import openflux.app as appmod  # noqa: E402
 from openflux.scheduler import Scheduler  # noqa: E402
@@ -24,9 +24,19 @@ def client(monkeypatch):
     sch.start()
     monkeypatch.setattr(appmod.state, "engine", eng)
     monkeypatch.setattr(appmod.state, "scheduler", sch)
+    pin_settings(monkeypatch)
     with TestClient(appmod.app) as c:
         yield c
     sch.stop()
+
+
+def pin_settings(monkeypatch):
+    """The defaults these tests assume, whatever .env says."""
+    import dataclasses
+
+    monkeypatch.setattr(appmod, "settings", dataclasses.replace(
+        appmod.settings, default_eot_threshold=0.7, default_eot_timeout_ms=5000, record_dir="", smart_turn=True,
+        turn_stop_ms=200, turn_fallback_seconds=3.0, model_eou_confidence=0.6, api_keys=frozenset()))
 
 
 def run(client, tokens, query="", before_close=None):
@@ -65,6 +75,15 @@ def test_one_turn_ends_on_eou(client):
     assert end["turn_index"] == 0 and end["end_of_turn_confidence"] >= 0.7
     assert [w["word"] for w in end["words"]] == ["W5", "w6"] and end["words"][0]["confidence"] == 0.9
     assert end["audio_window_start"] == 0.0
+
+
+def test_turn_ends_on_smart_turn_signal(client):
+    """Smart Turn's verdict arrives as its own event and ends the turn right away."""
+    msgs = run(client, [5, 6, DONE] + [SILENCE] * 3, "?eot_threshold=0.9")
+    assert turns(msgs) == [("StartOfTurn", "W5", None), ("EndOfTurn", "W5 w6", "model")]
+    end = [m for m in msgs if m.get("event") == "EndOfTurn"][0]
+    assert end["audio_window_end"] == 0.48  # at the DONE step, not 3 silent steps later
+    assert end["end_of_turn_confidence"] >= 0.9
 
 
 def test_two_turns_and_turn_index(client):
@@ -146,6 +165,7 @@ def slow(monkeypatch):
     sch.start()
     monkeypatch.setattr(appmod.state, "engine", eng)
     monkeypatch.setattr(appmod.state, "scheduler", sch)
+    pin_settings(monkeypatch)
     with TestClient(appmod.app) as c:
         yield c, eng, sch
     sch.stop()
@@ -184,3 +204,21 @@ def test_audio_after_close_stream_is_ignored(slow):
                 break
     assert turns(msgs)[-1] == ("EndOfTurn", "W5 w6", "end_of_stream")
     assert 7 not in [t for _, t in eng.log]
+
+
+def test_record_dir_saves_audio_and_events(client, monkeypatch, tmp_path):
+    import dataclasses
+    import time
+    import wave
+
+    monkeypatch.setattr(appmod, "settings", dataclasses.replace(appmod.settings, record_dir=str(tmp_path)))
+    run(client, [5, 6, EOU] + [SILENCE] * 3)
+    deadline = time.time() + 2
+    while len(list(tmp_path.glob("*.json"))) < 1 and time.time() < deadline:
+        time.sleep(0.02)
+    (wav,) = tmp_path.glob("*.wav")
+    with wave.open(str(wav)) as w:
+        assert w.getframerate() == 16000 and w.getnframes() == 6 * STEP
+    data = json.loads(next(tmp_path.glob("*.json")).read_text())
+    assert data["events"][0]["type"] == "Connected"
+    assert any(e.get("event") == "EndOfTurn" for e in data["events"])

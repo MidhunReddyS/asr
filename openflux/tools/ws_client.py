@@ -4,7 +4,7 @@ Stream one WAV and print the turns:
     python tools/ws_client.py a.wav [--realtime]
 
 Phase 2 exit test: run each WAV alone (reference), then all at the same time, and
-check every stream gets exactly the same tokens:
+check every stream gets exactly the same text pieces:
     python tools/ws_client.py a.wav b.wav c.wav d.wav e.wav --concurrency-check
 """
 
@@ -42,12 +42,12 @@ async def stream_wav(url: str, path: str, packet_ms: int = 20, realtime: bool = 
         async for raw in ws:
             m = json.loads(raw)
             if m["type"] == "Tick":
-                out["tokens"] += m["tokens"]
+                out["tokens"] += m["pieces"]
                 if m["text"]:
                     cur.append(m["text"])
-                if m["eou"] or m["eob"]:
-                    out["turns"].append(" ".join(cur))
-                    cur = []
+            elif m["type"] == "TurnSignal" and m["p_complete"] >= 0.5 and cur:
+                out["turns"].append(" ".join(cur))  # Smart Turn says complete
+                cur = []
             elif m["type"] == "Error":
                 out["errors"].append(f'{m["code"]}: {m["description"]}')
         await sender

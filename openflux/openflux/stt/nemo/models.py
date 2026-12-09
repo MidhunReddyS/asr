@@ -1,4 +1,4 @@
-"""Loading, inspecting and warming up NeMo cache-aware streaming models.
+"""Loading, inspecting and warming up NeMo cache-aware streaming models (NeMo adapter).
 
 The model objects returned here hold NO per-stream state: callers own the
 encoder caches (see get_initial_cache_state) and pass them in on every step.
@@ -170,27 +170,12 @@ def warmup(model, steps: int = 3) -> float:
     return sum(times[1:] or times) / len(times[1:] or times)
 
 
-@dataclass
-class LoadedModels:
-    asr: Any
-    eou: Any
-    asr_info: ModelInfo
-    eou_info: ModelInfo
-    device: str
-
-
-def load_all(asr_name: str, eou_name: str, device: str,
-             asr_att_context: Optional[list[int]] = None) -> LoadedModels:
+def load(name: str, device: str, att_context_size: Optional[list[int]] = None):
+    """Load, inspect and warm up one model. Returns (model, ModelInfo, device actually used)."""
     device = resolve_device(device)
-    out = {}
-    # The EOU model only supports its trained [70,1]; leave it at its default.
-    for role, name, att in (("asr", asr_name, asr_att_context), ("eou", eou_name, None)):
-        t0 = time.perf_counter()
-        model = load_model(name, device, att_context_size=att)
-        info = inspect_model(name, model)
-        step_ms = warmup(model)
-        log.info("%s model %s loaded in %.1fs on %s; warm step %.1f ms", role, name,
-                 time.perf_counter() - t0, device, step_ms)
-        out[role] = (model, info)
-    return LoadedModels(asr=out["asr"][0], eou=out["eou"][0], asr_info=out["asr"][1],
-                        eou_info=out["eou"][1], device=device)
+    t0 = time.perf_counter()
+    model = load_model(name, device, att_context_size=att_context_size)
+    info = inspect_model(name, model)
+    step_ms = warmup(model)
+    log.info("model %s loaded in %.1fs on %s; warm step %.1f ms", name, time.perf_counter() - t0, device, step_ms)
+    return model, info, device

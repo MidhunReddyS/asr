@@ -22,6 +22,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends g++ git \
     && pip install Cython packaging && pip install -r requirements.txt \
     && apt-get purge -y --auto-remove g++ git && rm -rf /var/lib/apt/lists/*
 
+# Turn detection: Silero VAD + Smart Turn (ONNX on CPU). silero-vad without its deps: torch is already here.
+RUN pip install "onnxruntime>=1.18" && pip install --no-deps "silero-vad==6.3"
+
 # Models are NOT baked in: they are downloaded into the /models volume on first start (Phase 0).
 COPY openflux/ ./openflux/
 COPY scripts/ ./scripts/

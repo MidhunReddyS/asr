@@ -3,7 +3,7 @@
     python tools/inspect_models.py --wav tests/data/two_turns.wav [--device cuda] [--model NAME ...]
             [--att-context 70,1]
 
-Answers: does the model emit <EOU>? which lookaheads exist? cache size per stream?
+NeMo models only. Answers: does the model emit <EOU>? which lookaheads exist? cache size per stream?
 step latency? does streaming output match offline transcribe()?
 """
 
@@ -21,7 +21,7 @@ import soundfile as sf  # noqa: E402
 import torch  # noqa: E402
 
 from openflux.config import Settings  # noqa: E402
-from openflux.engine.models import inspect_model, load_model, resolve_device  # noqa: E402
+from openflux.stt.nemo.models import inspect_model, load_model, resolve_device  # noqa: E402
 
 
 def stream_file(model, audio, sr) -> tuple[str, list[str], list[float]]:
@@ -63,7 +63,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--wav", required=True)
     ap.add_argument("--device", default=s.device)
-    ap.add_argument("--model", nargs="*", default=[s.asr_model, s.eou_model])
+    ap.add_argument("--model", nargs="*", default=[s.asr_model])
     ap.add_argument("--att-context", default=None, help="e.g. 70,1")
     args = ap.parse_args()
 

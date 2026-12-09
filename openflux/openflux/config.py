@@ -12,9 +12,10 @@ def _env(name: str, default: str) -> str:
 
 @dataclass(frozen=True)
 class Settings:
+    # STT adapter (openflux/stt/__init__.py BACKENDS) and the model it loads.
+    stt_backend: str = field(default_factory=lambda: _env("STT_BACKEND", "nemo"))
     asr_model: str = field(default_factory=lambda: _env("ASR_MODEL", "nvidia/nemotron-speech-streaming-en-0.6b"))
-    eou_model: str = field(default_factory=lambda: _env("EOU_MODEL", "nvidia/parakeet_realtime_eou_120m-v1"))
-    # Nemotron lookahead [left, right] in 80 ms frames; right in {0,1,6,13} -> 80/160/560/1120 ms chunks.
+    # NeMo: lookahead [left, right] in 80 ms frames; Nemotron right in {0,1,6,13} -> 80/160/560/1120 ms chunks.
     asr_att_context: tuple[int, int] = field(
         default_factory=lambda: tuple(int(x) for x in _env("ASR_ATT_CONTEXT", "70,1").split(","))  # type: ignore[misc]
     )
@@ -44,10 +45,20 @@ class Settings:
     # Defaults for per-connection turn parameters (clients can override via query string).
     default_eot_threshold: float = field(default_factory=lambda: float(_env("DEFAULT_EOT_THRESHOLD", "0.7")))
     default_eot_timeout_ms: int = field(default_factory=lambda: int(_env("DEFAULT_EOT_TIMEOUT_MS", "5000")))
-    # End-of-turn confidence (openflux.turn): value when the EOU model emits <EOU>, and how many
-    # seconds of continued silence it takes to rise to 1.0. Calibrated properly in Phase 6.
-    eou_confidence: float = field(default_factory=lambda: float(_env("EOU_CONFIDENCE", "0.6")))
-    eou_ramp_seconds: float = field(default_factory=lambda: float(_env("EOU_RAMP_SECONDS", "1.0")))
+    # Debugging: save each /v2/listen session's audio (16 kHz WAV) and events (JSON) here. Empty = off.
+    record_dir: str = field(default_factory=lambda: _env("RECORD_DIR", ""))
+    # Turn detection (Phase 5, openflux.turn): Silero VAD + Smart Turn for every model, plus the STT
+    # model's own end-of-utterance signal when it has one.
+    smart_turn: bool = field(default_factory=lambda: _env("SMART_TURN", "1") not in ("0", "false", "no"))
+    # A local .onnx path, or "<hf repo>:<file>".
+    smart_turn_model: str = field(default_factory=lambda: _env(
+        "SMART_TURN_MODEL", "pipecat-ai/smart-turn-v3:smart-turn-v3.2-cpu.onnx"))
+    # VAD silence before Smart Turn judges a pause.
+    turn_stop_ms: int = field(default_factory=lambda: int(_env("TURN_STOP_MS", "200")))
+    # After a verdict, confidence rises to 1.0 over this much more silence (fallback for "incomplete").
+    turn_fallback_seconds: float = field(default_factory=lambda: float(_env("TURN_FALLBACK_SECONDS", "3.0")))
+    # Confidence when the STT model's own end-of-utterance fires (0.8 once the VAD also hears a pause).
+    model_eou_confidence: float = field(default_factory=lambda: float(_env("MODEL_EOU_CONFIDENCE", "0.6")))
 
     @property
     def auth_enabled(self) -> bool:

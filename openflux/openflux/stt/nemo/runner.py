@@ -45,7 +45,6 @@ class StepOutput:
     token_frames: list[int]  # absolute encoder frame index of each new token
     frame_start: int  # absolute index of the first new encoder frame
     n_frames: int  # new encoder frames in this step
-    watch_logprobs: Optional[torch.Tensor] = None  # [n_frames] per-frame log-prob of `watch_token` (e.g. <EOU>)
 
 
 @dataclass
@@ -133,7 +132,7 @@ class _EncoderGraph:
 
 
 class ModelRunner:
-    def __init__(self, model, watch_token: Optional[str] = None, precision: str = "fp32",
+    def __init__(self, model, precision: str = "fp32",
                  cuda_graphs: bool = False, max_batch: int = 64):
         if precision not in _DTYPES:
             raise ValueError(f"precision must be one of {sorted(_DTYPES)}, got {precision!r}")
@@ -149,7 +148,6 @@ class ModelRunner:
         )
         vocab = model.tokenizer.vocab
         self.blank_id = len(vocab)
-        self.watch_id = vocab.index(watch_token) if watch_token else None
         self.n_feat = int(model.cfg.preprocessor.features)
         self.device = next(model.parameters()).device
         self.decoder = getattr(getattr(model.decoding, "decoding", None), "decoding_computer", None)
@@ -174,7 +172,7 @@ class ModelRunner:
     def reset_decoder(self, st: ModelStreamState) -> None:
         """Forget encoder + decoder context but keep the feature history and step timing.
 
-        Used for the EOU model after each end of turn (it stops emitting otherwise).
+        Used after a model's own <EOU>/<EOB> (that model family stops emitting otherwise).
         """
         st.cache_last_channel, st.cache_last_time, st.cache_last_channel_len = (
             self.model.encoder.get_initial_cache_state(batch_size=1)
@@ -236,7 +234,14 @@ class ModelRunner:
         for st in sts:
             chunk = st.pending[:, :take]
             st.pending = st.pending[:, take:]
-            xs.append(chunk if first else torch.cat([st.pre_cache, chunk], dim=1))
+            if first:
+                xs.append(chunk)
+                continue
+            pre = st.pre_cache
+            if pre.shape[1] < self.shape.pre_cache:  # short first chunk (e.g. 80 ms steps): zeros, as NeMo does
+                pad = pre.new_zeros(pre.shape[0], self.shape.pre_cache - pre.shape[1])
+                pre = torch.cat([pad, pre], dim=1)
+            xs.append(torch.cat([pre, chunk], dim=1))
         x = torch.stack(xs)  # [B, n_feat, T]
         b = len(sts)
         # caches: [layers, B, ...] for the two tensors, [B] for the lengths
@@ -328,8 +333,6 @@ class ModelRunner:
         labels = ali.labels[:, :width]
         tok_logp = logp.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
         cols = [labels, ali.timestamps[:, :width], tok_logp]
-        if self.watch_id is not None:
-            cols.append(logp[..., self.watch_id])
         # one device->host copy for the whole batch
         cpu = [t.cpu().numpy() for t in cols]
         n, enc_len = n.cpu().numpy(), enc_len.cpu().numpy()
@@ -353,16 +356,10 @@ class ModelRunner:
             raise RuntimeError(f"alignment tokens {tokens} != transcript {ys}")
         if k and (ts.min() < 0 or ts.max() >= n_frames):
             raise RuntimeError(f"alignment frames {ts.tolist()} outside this step's {n_frames} frames")
-        watch = None
-        if self.watch_id is not None:
-            w = np.full(n_frames, -np.inf, dtype=np.float32)
-            np.maximum.at(w, ts, cpu[3][i, :k])
-            watch = torch.from_numpy(w)
         return StepOutput(
             tokens=tokens,
             token_probs=np.exp(lp[keep]).astype(float).tolist(),
             token_frames=(frame0 + ts[keep]).astype(int).tolist(),
             frame_start=frame0,
             n_frames=n_frames,
-            watch_logprobs=watch,
         )

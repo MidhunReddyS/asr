@@ -13,8 +13,12 @@ Errors: a stream whose own output is bad gets INTERNAL and is closed; the rest o
 batch carries on. If a batched GPU call itself fails (features or model step), every
 stream in that batch is closed with INTERNAL, since their states may be half-updated.
 
+Turn signals (Smart Turn verdicts, computed in a worker thread) are delivered as
+TurnSignalEvents as soon as they are ready; the engine wakes this loop through `notify`.
+
 Kept free of torch/NeMo imports: the engine is passed in (any object with `new_stream()`
-and `step_streams(streams)`), so scheduling logic is unit-tested with a fake engine.
+and `step_streams(streams)`; optionally `ingest_streams`, `take_turn_signal` and `notify`),
+so scheduling logic is unit-tested with a fake engine.
 """
 
 from __future__ import annotations
@@ -37,6 +41,11 @@ log = logging.getLogger(__name__)
 @dataclass
 class TickEvent:
     tick: Any  # engine.stream.Tick
+
+
+@dataclass
+class TurnSignalEvent:
+    signal: Any  # engine.stream.TurnSignal: Smart Turn's verdict on a pause, sent as soon as it is ready
 
 
 @dataclass
@@ -66,6 +75,7 @@ class _Slot:
     inbox_samples: int = 0
     close_requested: bool = False
     cancelled: bool = False
+    finalize_requested: bool = False  # flush this stream's pending text (its turn is ending)
 
 
 def _pct(xs: list[float], q: float) -> float:
@@ -157,6 +167,9 @@ class Scheduler:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        if hasattr(engine, "notify"):  # async turn signals (Smart Turn) wake the loop when ready
+            engine.notify = self._wake.set
+        self._take_signal = getattr(engine, "take_turn_signal", None)
 
     # ---- lifecycle ------------------------------------------------------------------------------
     def start(self) -> None:
@@ -223,9 +236,9 @@ class Scheduler:
             self.stats.active_streams = len(self._slots)
 
     def _fail(self, slot: _Slot, code: str, description: str) -> None:
+        self._remove(slot)  # first: a client that sees ClosedEvent must not still count as active
         slot.emit(ErrorEvent(code, description))
         slot.emit(ClosedEvent())
-        self._remove(slot)
 
     def _take_inbox(self, slot: _Slot) -> tuple[Optional[np.ndarray], bool]:
         """New audio for one stream (None if there is none), and whether its input is closed."""
@@ -295,6 +308,8 @@ class Scheduler:
                     self._internal_error(slot, e)
             for i in range(0, len(ready), self.max_batch):
                 self._step_batch(ready[i: i + self.max_batch])
+            self._run_finalize(slots)
+            self._deliver_turn_signals(slots)
             self.stats.rounds += 1
             if ready:
                 t1 = time.perf_counter()
@@ -303,6 +318,54 @@ class Scheduler:
                 self._wake.wait(self.idle_wait)
                 self._wake.clear()
         log.info("scheduler stopped")
+
+    def finalize(self, stream_id: int) -> None:
+        """Ask for this stream's pending text now (any thread); it comes as a TickEvent whose
+        tick.stt.final is True. Ignored if the engine cannot do it."""
+        slot = self._slots.get(stream_id)
+        if slot is not None and hasattr(self.engine, "finalize_streams"):
+            slot.finalize_requested = True
+            self._wake.set()
+
+    def _run_finalize(self, slots: list[_Slot]) -> None:
+        todo = [s for s in slots if s.finalize_requested and not s.cancelled and s.id in self._slots]
+        if not todo:
+            return
+        for s in todo:
+            s.finalize_requested = False
+        try:
+            results = self.engine.finalize_streams([s.stream for s in todo])
+        except Exception as e:  # noqa: BLE001
+            log.exception("finalize for %d streams failed", len(todo))
+            for s in todo:
+                self._internal_error(s, e)
+            return
+        for slot, res in zip(todo, results):
+            if isinstance(res, Exception):
+                self._internal_error(slot, res)
+            else:
+                slot.emit(TickEvent(res))
+
+    def end_turn(self, stream_id: int, at: float) -> None:
+        """Tell the engine a turn ended at audio time `at` (any thread: it only sets a number)."""
+        slot = self._slots.get(stream_id)
+        end_turn = getattr(self.engine, "end_turn", None)
+        if slot is not None and end_turn is not None:
+            end_turn(slot.stream, at)
+
+    def _deliver_turn_signals(self, slots: list[_Slot]) -> None:
+        if self._take_signal is None:
+            return
+        for slot in slots:
+            if slot.cancelled or slot.id not in self._slots:
+                continue
+            try:
+                sig = self._take_signal(slot.stream)
+            except Exception as e:  # noqa: BLE001 - a turn signal problem must not kill the stream
+                log.warning("turn signal for stream %d failed: %s: %s", slot.id, type(e).__name__, e)
+                continue
+            if sig is not None:
+                slot.emit(TurnSignalEvent(sig))
 
     def _internal_error(self, slot: _Slot, e: BaseException) -> None:
         log.error("stream %d failed: %s: %s", slot.id, type(e).__name__, e, exc_info=e)
@@ -320,8 +383,8 @@ class Scheduler:
         if slot.stream.ready():
             return True
         if slot.stream.done:
-            slot.emit(ClosedEvent())
             self._remove(slot)
+            slot.emit(ClosedEvent())
         return False
 
     def _step_batch(self, batch: list[_Slot]) -> None:

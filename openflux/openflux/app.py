@@ -3,6 +3,7 @@
 Phase 0: /health, /ready, background model loading.
 Phase 2: one Scheduler thread owns the GPU; /debug/stream exposes raw per-step output.
 Phase 3: /v2/listen (Flux-style turn events) replaces /debug/stream for clients.
+Phase 5: any STT adapter (openflux.stt) + Silero VAD + Smart Turn.
 """
 
 from __future__ import annotations
@@ -10,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -23,7 +23,8 @@ from fastapi.staticfiles import StaticFiles
 from openflux.config import settings
 from openflux.listen import handle_listen
 from openflux.protocol import Error
-from openflux.scheduler import ClosedEvent, ErrorEvent, Scheduler, SchedulerFull, TickEvent
+from openflux.scheduler import ClosedEvent, ErrorEvent, Scheduler, SchedulerFull, TickEvent, TurnSignalEvent
+from openflux.stt.base import pieces_text
 from openflux.session import Session
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -31,35 +32,31 @@ log = logging.getLogger("openflux")
 
 
 class _State:
-    models = None  # openflux.engine.models.LoadedModels once loaded
-    engine = None  # openflux.engine.stream.Engine (or a test double with detokenize/frame_seconds)
+    engine = None  # openflux.engine.stream.Engine (or a test double)
     scheduler: Optional[Scheduler] = None
     load_error: Optional[str] = None
+    device: Optional[str] = None  # GPU the STT model runs on (for /stats), if any
 
 
 state = _State()
 
 
 async def _load_models() -> None:
-    # Imported lazily so the API (and its tests) can run without torch/NeMo installed.
-    from openflux.engine.models import load_all
-    from openflux.engine.stream import Engine
-
     try:
-        state.models = await asyncio.to_thread(
-            load_all, settings.asr_model, settings.eou_model, settings.device, list(settings.asr_att_context)
-        )
-        engine = Engine(state.models, precision=settings.precision, cuda_graphs=settings.cuda_graphs,
-                        max_batch=settings.max_batch)
-        await asyncio.to_thread(engine.warm_up, min(settings.max_batch, settings.max_sessions))
+        from openflux.engine.build import build_engine  # lazy: the API runs without torch/NeMo
+
+        engine = await asyncio.to_thread(build_engine, settings, None, min(settings.max_batch, settings.max_sessions))
         scheduler = Scheduler(engine, max_streams=settings.max_sessions,
                               max_backlog_seconds=settings.max_backlog_seconds, sample_rate=engine.sample_rate,
                               max_batch=settings.max_batch)
         scheduler.start()
+        state.device = getattr(engine.stt, "device", None)
         state.engine, state.scheduler = engine, scheduler
-        log.info("Models ready on %s (%s, CUDA graphs %s); accepting up to %d streams, batches of up to %d",
-                 state.models.device, settings.precision, "on" if engine.cuda_graphs else "off",
-                 settings.max_sessions, settings.max_batch)
+        info = engine.stt.info
+        log.info("Ready: %s via %s (%s, CUDA graphs %s, own end-of-utterance %s), Smart Turn %s; "
+                 "up to %d streams, batches of up to %d", info.model, info.backend, settings.precision,
+                 "on" if engine.cuda_graphs else "off", "yes" if info.has_eou else "no",
+                 "on" if engine.smart_turn else "off", settings.max_sessions, settings.max_batch)
     except Exception as e:  # noqa: BLE001 - surface any load failure through /ready
         state.load_error = f"{type(e).__name__}: {e}"
         log.exception("Model loading failed")
@@ -87,19 +84,17 @@ async def health() -> dict:
 
 @app.get("/ready")
 async def ready() -> JSONResponse:
-    m, sch = state.models, state.scheduler
+    e, sch = state.engine, state.scheduler
     body = {
         "ready": sch is not None,
-        "device": m.device if m else None,
+        "stt_backend": settings.stt_backend,
         "asr_model": settings.asr_model,
-        "eou_model": settings.eou_model,
         "error": state.load_error,
     }
     if sch is not None:
         body["streams"] = _stream_stats(sch)
-    if m is not None:
-        body["asr"] = m.asr_info.as_dict()
-        body["eou"] = m.eou_info.as_dict()
+        if hasattr(e, "describe"):
+            body["engine"] = e.describe()
     return JSONResponse(body, status_code=200 if sch is not None else 503)
 
 
@@ -110,16 +105,18 @@ def _stream_stats(sch: Scheduler) -> dict:
 
 
 def _gpu_stats() -> Optional[dict]:
-    m = state.models
-    if m is None or not str(m.device).startswith("cuda"):
+    dev = state.device
+    if state.engine is None or not str(dev or "").startswith("cuda"):
         return None
     import torch  # loaded with the models
 
-    free, total = torch.cuda.mem_get_info(m.device)
+    if not torch.cuda.is_available():
+        return None
+    free, total = torch.cuda.mem_get_info(dev)
     mb = lambda b: round(b / 2**20)  # noqa: E731
-    return {"name": torch.cuda.get_device_name(m.device), "used_mb": mb(total - free), "total_mb": mb(total),
-            "allocated_mb": mb(torch.cuda.memory_allocated(m.device)),
-            "reserved_mb": mb(torch.cuda.memory_reserved(m.device))}
+    return {"name": torch.cuda.get_device_name(dev), "used_mb": mb(total - free), "total_mb": mb(total),
+            "allocated_mb": mb(torch.cuda.memory_allocated(dev)),
+            "reserved_mb": mb(torch.cuda.memory_reserved(dev))}
 
 
 @app.get("/stats")
@@ -128,7 +125,9 @@ async def stats() -> JSONResponse:
     sch = state.scheduler
     if sch is None:
         return JSONResponse({"ready": False, "error": state.load_error}, status_code=503)
-    return JSONResponse({"ready": True, "streams": _stream_stats(sch), "gpu": _gpu_stats()})
+    st = getattr(state.engine, "smart_turn", None)
+    return JSONResponse({"ready": True, "streams": _stream_stats(sch), "gpu": _gpu_stats(),
+                         "smart_turn": st.stats() if st is not None and hasattr(st, "stats") else None})
 
 
 # ---- /debug/stream (Phase 2; development only) ----------------------------------------------------
@@ -138,16 +137,15 @@ async def _reject(ws: WebSocket, code: str, description: str, ws_code: int) -> N
 
 
 def _tick_json(tick) -> dict:
-    e = state.engine
-    logp = tick.logp_eou
+    u = tick.stt
     return {
         "type": "Tick",
-        "start": round(tick.asr.frame_start * e.frame_seconds, 3),
-        "tokens": tick.asr.tokens,
-        "text": e.detokenize(tick.asr.tokens),
-        "eou": tick.eou_emitted,
-        "eob": tick.eob_emitted,
-        "logp_eou": round(logp, 2) if math.isfinite(logp) else None,
+        "start": round(u.start, 3),
+        "end": round(u.end, 3),
+        "pieces": [p.text for p in u.pieces],
+        "text": pieces_text(u.pieces),
+        "eou": bool(u.eou),
+        "vad_silence": round(tick.vad_silence_s, 3),
     }
 
 
@@ -157,6 +155,9 @@ async def _pump(ws: WebSocket, session: Session) -> None:
         ev = await session.next_event()
         if isinstance(ev, TickEvent):
             await ws.send_json(_tick_json(ev.tick))
+        elif isinstance(ev, TurnSignalEvent):
+            await ws.send_json({"type": "TurnSignal", "p_complete": round(ev.signal.p_complete, 3),
+                                "pause_start": round(ev.signal.pause_start, 3)})
         elif isinstance(ev, ErrorEvent):
             await ws.send_json(Error(code=ev.code, description=ev.description).model_dump())
         elif isinstance(ev, ClosedEvent):
@@ -166,7 +167,8 @@ async def _pump(ws: WebSocket, session: Session) -> None:
 
 @app.websocket("/debug/stream")
 async def debug_stream(ws: WebSocket) -> None:
-    """Raw engine output: one {"type":"Tick"} per 160 ms step. Audio: linear16, 16 kHz, mono.
+    """Raw engine output: one {"type":"Tick"} per STT step, and {"type":"TurnSignal"} when Smart Turn
+    has judged a pause. Audio: linear16, 16 kHz, mono.
     Send {"type":"CloseStream"} to flush; the server closes the socket when done."""
     await ws.accept()
     if not settings.debug_endpoints:

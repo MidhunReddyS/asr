@@ -1,4 +1,4 @@
-"""End-to-end engine test with the real models. Slow; runs only with OPENFLUX_MODEL_TESTS=1.
+"""End-to-end engine tests with the real models. Slow; runs only with OPENFLUX_MODEL_TESTS=1.
 
     OPENFLUX_MODEL_TESTS=1 pytest tests/test_engine_e2e.py
 """
@@ -13,20 +13,26 @@ if os.getenv("OPENFLUX_MODEL_TESTS") != "1":
 import soundfile as sf  # noqa: E402
 
 from openflux.config import Settings  # noqa: E402
-from openflux.engine.models import load_all  # noqa: E402
-from openflux.engine.stream import Engine  # noqa: E402
+from openflux.engine.build import build_engine  # noqa: E402
+from openflux.engine.replay import replay  # noqa: E402
+from openflux.stt.base import pieces_text  # noqa: E402
+from openflux.turn import TurnParams  # noqa: E402
 
-WAV = os.path.join(os.path.dirname(__file__), "data", "two_turns.wav")
+DATA = os.path.join(os.path.dirname(__file__), "data")
 
 
 @pytest.fixture(scope="module")
 def engine():
-    s = Settings()
-    return Engine(load_all(s.asr_model, s.eou_model, s.device, list(s.asr_att_context)))
+    return build_engine(Settings())
 
 
-def _run(engine, packet):
-    audio, sr = sf.read(WAV, dtype="float32")
+def _audio(name="two_turns.wav"):
+    audio, _ = sf.read(os.path.join(DATA, name), dtype="float32")
+    return audio
+
+
+def _run(engine, packet, audio=None):
+    audio = _audio() if audio is None else audio
     st = engine.new_stream()
     ticks = []
     for i in range(0, len(audio), packet):
@@ -35,87 +41,78 @@ def _run(engine, packet):
     return ticks
 
 
-def _turns(engine, ticks):
-    turns, cur = [], []
-    for t in ticks:
-        cur += t.asr.tokens
-        if t.eou_emitted:
-            turns.append(engine.detokenize(cur))
-            cur = []
-    return turns, engine.detokenize(cur)
+def _texts(ticks):
+    return [([p.text for p in t.stt.pieces], t.stt.eou) for t in ticks]
 
 
-def test_two_turns_detected(engine):
-    turns, rest = _turns(engine, _run(engine, 320))
-    assert len(turns) == 2, turns  # needs the EOU-model reset after each <EOU>
-    assert "table for two people tomorrow evening" in turns[0]
-    assert "three people instead" in turns[1]
-    assert rest.strip() == ""
+def test_transcript(engine):
+    text = pieces_text([p for t in _run(engine, 320) for p in t.stt.pieces]).lower()
+    assert "table for two people tomorrow evening" in text
+    assert "three people instead" in text
 
 
 def test_packet_size_does_not_change_output(engine):
-    a = [t.asr.tokens for t in _run(engine, 320)]
-    b = [t.asr.tokens for t in _run(engine, 4096)]
-    assert sum(a, []) == sum(b, [])
+    a = [p for x, _ in _texts(_run(engine, 320)) for p in x]
+    b = [p for x, _ in _texts(_run(engine, 4096)) for p in x]
+    assert a == b
 
 
 def test_state_does_not_grow(engine):
     st = engine.new_stream()
-    audio, _ = sf.read(WAV, dtype="float32")
+    audio = _audio()
     for _ in range(3):
         for i in range(0, len(audio), 2560):
             st.feed(audio[i: i + 2560])
-    assert st.asr.dec is not None and not hasattr(st.asr.dec, "alignments")  # decoder state only
-    assert st.asr.pending.shape[1] < 16 and st.feat.audio.size < 4096
+    assert st.stt.run.dec is not None and not hasattr(st.stt.run.dec, "alignments")  # decoder state only
+    assert st.stt.run.pending.shape[1] < 16 and st.stt.feat.audio.size < 4096
+    assert st.audio.size <= 10 * 16000 and len(st.vad.changes) <= 64
 
 
 def test_transcribe_does_not_leave_dropout_on(engine):
     """Regression (Phase 1): NeMo transcribe() leaves modules in train mode -> random streaming output."""
-    before = [t.asr.tokens for t in _run(engine, 2560)]
-    audio, _ = sf.read(WAV, dtype="float32")
-    engine.asr.model.transcribe([audio], batch_size=1, verbose=False)
-    after = [t.asr.tokens for t in _run(engine, 2560)]
-    assert sum(after, []) == sum(before, [])
+    before = _texts(_run(engine, 2560))
+    engine.stt.model.transcribe([_audio()], batch_size=1, verbose=False)
+    assert _texts(_run(engine, 2560)) == before
+
+
+def test_vad_marks_the_pauses(engine):
+    ticks = _run(engine, 320)
+    assert max(t.vad_silence_s for t in ticks) > 0.5  # two_turns has a long pause
+    assert any(t.vad_silence_s == 0 for t in ticks)
 
 
 def test_three_turns_with_hesitation_flux_events(engine):
-    """Phase 3 exit test: 3 utterances (one with a 0.7 s mid-sentence pause) -> exactly 3 EndOfTurns."""
-    from openflux.listen import tick_to_input
-    from openflux.turn import TurnManager, TurnParams
-
-    audio, _ = sf.read(os.path.join(os.path.dirname(__file__), "data", "three_turns.wav"), dtype="float32")
-    st = engine.new_stream()
-    tm = TurnManager(engine, TurnParams(eot_threshold=0.9, eager_eot_threshold=0.6))
-    events = []
-    for i in range(0, len(audio), 320):
-        for tick in st.feed(audio[i: i + 320]):
-            events += tm.on_tick(tick_to_input(tick, engine.frame_seconds))
-    for tick in st.finish():
-        events += tm.on_tick(tick_to_input(tick, engine.frame_seconds))
-    events += tm.finish()
-    ends = [e for e in events if e.event == "EndOfTurn"]
-    assert [e.transcript for e in ends] == [
-        "Hi, I need to change my flight to Boston",
-        "I was thinking maybe next Friday morning if there is a seat available",
-        "What would the change fee be",
-    ]
-    assert all(e.trigger == "model" for e in ends)
-    # every EndOfTurn was announced by an EagerEndOfTurn with the same transcript
-    eager = [e.transcript for e in events if e.event == "EagerEndOfTurn"]
-    assert all(e.transcript in eager for e in ends)
+    """Exit test (Phase 3, again in Phase 5): 3 utterances, one with a 0.7 s mid-sentence pause
+    -> exactly 3 EndOfTurns, ended by the turn signals (not the timeout)."""
+    r = replay(engine, _audio("three_turns.wav"), params=TurnParams(eot_threshold=0.7, eager_eot_threshold=0.5))
+    trace = [(e.event, e.transcript, e.end_of_turn_confidence, e.audio_window_end)
+             for e in r.events if e.event != "Update"]
+    assert [e.transcript for e in r.ends] == [
+        "Hi, I need to change my flight to Boston.",
+        "I was thinking maybe next Friday morning if there is a seat available.",
+        "What would the change fee be?",
+    ], trace
+    assert all(e.trigger == "model" for e in r.ends), trace
+    eager = [e.transcript for e in r.events if e.event == "EagerEndOfTurn"]
+    assert all(e.transcript in eager for e in r.ends), trace  # every EndOfTurn was announced
 
 
 @pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="CUDA graphs need a GPU")
 def test_cuda_graph_encoders_match_eager(engine):
     """The CUDA-graph encoder step (Phase 4) gives exactly the eager output, alone and batched
     (3 streams -> padded into the 4-stream graph)."""
-    graphed = Engine(engine.models, cuda_graphs=True, max_batch=8)
-    assert graphed.cuda_graphs
-    eager = [(t.asr.tokens, t.eou_emitted) for t in _run(engine, 2560)]
-    assert [(t.asr.tokens, t.eou_emitted) for t in _run(graphed, 2560)] == eager
-    assert graphed.asr._graphs, "steady-state steps should have used a graph"
+    from openflux.engine.stream import Engine
+    from openflux.stt.nemo.adapter import NemoStreamingSTT
 
-    audio, _ = sf.read(WAV, dtype="float32")
+    stt = engine.stt
+    graphed = Engine(NemoStreamingSTT(stt.model, stt.model_info, stt.device, cuda_graphs=True, max_batch=8),
+                     vad=engine.vad)
+    assert graphed.cuda_graphs
+    eager = _texts(_run(engine, 2560))
+    assert _texts(_run(graphed, 2560)) == eager
+    assert graphed.stt.runner._graphs, "steady-state steps should have used a graph"
+
+    audio = _audio()
     streams = [graphed.new_stream() for _ in range(3)]
     got = [[] for _ in streams]
     for i in range(0, len(audio) + 2560, 2560):
@@ -128,6 +125,6 @@ def test_cuda_graph_encoders_match_eager(engine):
         while any(s.ready() for s in streams):
             ready = [k for k, s in enumerate(streams) if s.ready()]
             for k, t in zip(ready, graphed.step_streams([streams[k] for k in ready])):
-                got[k].append((t.asr.tokens, t.eou_emitted))
+                got[k] += _texts([t])
     for g in got:
         assert g == eager

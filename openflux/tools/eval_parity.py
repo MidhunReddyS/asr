@@ -9,6 +9,7 @@ Reports WER against the references for offline and streaming, and the WER betwee
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import io
 import os
 import re
@@ -25,8 +26,9 @@ import torch  # noqa: E402
 from huggingface_hub import hf_hub_download  # noqa: E402
 
 from openflux.config import Settings  # noqa: E402
-from openflux.engine.models import load_all  # noqa: E402
+from openflux.engine.build import build_engine  # noqa: E402
 from openflux.engine.stream import Engine  # noqa: E402
+from openflux.stt.base import pieces_text  # noqa: E402
 
 
 def norm(text: str) -> str:
@@ -46,13 +48,13 @@ def load_clips(limit: int):
 
 def stream_text(engine: Engine, audio: np.ndarray, packet: int) -> str:
     s = engine.new_stream()
-    tokens: list[int] = []
+    pieces = []
     for i in range(0, len(audio), packet):
         for t in s.feed(audio[i: i + packet]):
-            tokens.extend(t.asr.tokens)
+            pieces.extend(t.stt.pieces)
     for t in s.finish():
-        tokens.extend(t.asr.tokens)
-    return engine.detokenize(tokens)
+        pieces.extend(t.stt.pieces)
+    return pieces_text(pieces)
 
 
 def main() -> None:
@@ -64,15 +66,15 @@ def main() -> None:
     ap.add_argument("--show", type=int, default=5, help="print this many differing pairs")
     args = ap.parse_args()
 
-    models = load_all(s.asr_model, s.eou_model, args.device, list(s.asr_att_context))
-    engine = Engine(models)
+    s = dataclasses.replace(s, device=args.device)
+    engine = build_engine(s, smart_turn=False)  # text only (NeMo backend: compared with offline transcribe())
 
     refs, offs, strs = [], [], []
     audio_s = stream_s = 0.0
     for cid, audio, sr, ref in load_clips(args.limit):
         assert sr == engine.sample_rate, sr
         with torch.inference_mode():
-            off = models.asr.transcribe([audio], batch_size=1, verbose=False)[0]
+            off = engine.stt.model.transcribe([audio], batch_size=1, verbose=False)[0]
         off = off.text if hasattr(off, "text") else off
         t0 = time.perf_counter()
         st = stream_text(engine, audio, sr * args.packet_ms // 1000)
@@ -88,7 +90,7 @@ def main() -> None:
     print(f"WER streaming vs ref: {jiwer.wer(refs, strs) * 100:.2f}%")
     print(f"WER streaming vs offline: {jiwer.wer(offs, strs) * 100:.2f}%  "
           f"identical={sum(a == b for a, b in zip(offs, strs))}/{len(refs)}")
-    print(f"streaming speed: {audio_s / stream_s:.2f}x real time (both models, this GPU)")
+    print(f"streaming speed: {audio_s / stream_s:.2f}x real time (STT + VAD, this GPU)")
 
 
 if __name__ == "__main__":

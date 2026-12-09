@@ -9,7 +9,7 @@ import soundfile as sf  # noqa: E402
 import torch  # noqa: E402
 from omegaconf import OmegaConf  # noqa: E402
 
-from openflux.engine.features import StreamingFeaturizer  # noqa: E402
+from openflux.stt.nemo.features import StreamingFeaturizer  # noqa: E402
 
 WAV = os.path.join(os.path.dirname(__file__), "data", "two_turns.wav")
 

@@ -11,6 +11,11 @@ NeMo cache-aware streaming. We reuse its ideas, not its structure.
 
 ## 1. Target architecture
 
+> **Since Phase 5** the second model is gone: one swappable STT model (any adapter, `openflux/stt/`)
+> runs on the GPU, and end of turn comes from Silero VAD + Smart Turn v3 on the CPU, plus the STT
+> model's own end-of-utterance if it has one. The diagram and the confidence rules in section 2
+> describe Phases 0–4; the current rules are in Phase 5 and `openflux/turn.py`.
+
 ```
  client ──ws──▶  Gateway (FastAPI)  ──▶  Session (per connection)
                   auth, params,           audio ring buffer, StreamState x2,
@@ -64,7 +69,7 @@ What this changes in the design:
 ## 2. Wire protocol (Flux-style): implemented in Phase 3
 
 `ws://host:8000/v2/listen?<params>`. Message shapes follow Deepgram Flux's API reference
-(checked 2026-12), so Flux client code can be ported by changing the URL. API-key auth comes in Phase 5.
+(checked 2026-12), so Flux client code can be ported by changing the URL. API-key auth comes in Phase 6.
 
 | Query param | Default | Meaning |
 |---|---|---|
@@ -106,14 +111,15 @@ IN_TURN|EAGER: conf ≥ eot_threshold (<1.0)                 EndOfTurn trigger=m
                no new words for eot_timeout_ms             EndOfTurn trigger=timeout
                ForceEndTurn / CloseStream                  EndOfTurn trigger=manual / end_of_stream
 ```
-`end_of_turn_confidence` is built from **events**, because the raw `<EOU>` log-probability is not
+`end_of_turn_confidence` (Phases 1–4; Phase 5 replaced these inputs with Smart Turn + VAD + the model's
+own EOU, same idea) is built from **events**, because the raw `<EOU>` log-probability is not
 calibrated (Phase 1 finding 4):
 - When the EOU model emits `<EOU>`/`<EOB>` with no new words since, confidence becomes **0.6** (`OPENFLUX_EOU_CONFIDENCE`). It then rises linearly to 1.0 over **1.0 s** (`OPENFLUX_EOU_RAMP_SECONDS`) of continued silence.
 - Before any `<EOU>`, silence alone raises it to at most 0.45 over 3 s. That can trigger eager mode but never `EndOfTurn`.
 - Any new word resets it.
 
 So `eot_threshold` acts as a **hold time after `<EOU>`**: 0.7 → +0.25 s, 0.8 → +0.5 s,
-0.9 → +0.75 s. Fitting a properly calibrated score on conversational data is Phase 6.
+0.9 → +0.75 s. Fitting a properly calibrated score on conversational data is Phase 7.
 
 ---
 
@@ -147,7 +153,7 @@ Each phase ends with something that runs and a test that proves it.
 1. **The two models share features and step timing.** Their preprocessors are identical (128 mel, n_fft 512, no normalisation) and so are their streaming shapes at [70,1]: first step 9 frames, then 16 new + 9 cached frames, 2 encoder frames out. One featurizer per stream feeds both, and `Engine` checks this at startup.
 2. **Memory leak avoided:** with `preserve_alignments`, NeMo keeps every frame's full-vocabulary scores and every token forever. The runner moves them out each step and keeps only `dec_state`. `tests/test_engine_e2e.py` checks the state stays flat.
 3. **Bug found: `transcribe()` leaves dropout on.** NeMo's `transcribe()` "unfreezes" the encoder/decoder/joint when it finishes, which puts them in train mode. Streaming afterwards was random and wrong (14.5% WER, nondeterministic). `ModelRunner` now forces eval mode before every step, and there's a regression test. The server must never call `transcribe()` on the serving models anyway.
-4. **`<EOU>` probability is not a usable confidence as is.** Its log-probability is about −950 during speech, about −200 in silence and just before `<EOU>`, and 0 at `<EOU>`. Phase 3 needs a calibrated score (e.g. temperature/affine on the logit margin, fitted in Phase 6) to drive `eot_threshold` / `eager_eot_threshold`. The `<EOU>` token itself is the reliable signal: it fired 0.8 s and 0.3 s after the last word of each turn in the test clip.
+4. **`<EOU>` probability is not a usable confidence as is.** Its log-probability is about −950 during speech, about −200 in silence and just before `<EOU>`, and 0 at `<EOU>`. Phase 3 needs a calibrated score (e.g. temperature/affine on the logit margin, fitted in Phase 7) to drive `eot_threshold` / `eager_eot_threshold`. The `<EOU>` token itself is the reliable signal: it fired 0.8 s and 0.3 s after the last word of each turn in the test clip.
 5. **Punctuation lands in the next turn:** Nemotron outputs a sentence's full stop together with the *next* word (`'. Actually'`). Phase 3's TurnManager should move leading punctuation back to the turn that just ended.
 6. **Laptop speed:** 0.43× real time for both models on the GTX 1050 Ti (torch 2.6). It's only usable for correctness work; speed must be measured on the server.
 
@@ -166,7 +172,7 @@ Each phase ends with something that runs and a test that proves it.
 
 ### Phase 3 — Turn detection and protocol
 - [x] `/v2/listen` (`listen.py`): query validation, `Connected`, binary + JSON frames, `CloseStream` flush, `ForceEndTurn`, `Configure`, `Warning`s. Message shapes checked against Flux's API reference
-- [x] End-of-turn confidence from `<EOU>` events plus silence (section 2). Each `Tick` keeps the raw per-frame `<EOU>` log-prob for Phase 6 calibration
+- [x] End-of-turn confidence from `<EOU>` events plus silence (section 2). Each `Tick` keeps the raw per-frame `<EOU>` log-prob for Phase 7 calibration
 - [x] `turn.py`: the TurnManager state machine. Pure Python; 13 unit tests cover every transition
 - [x] Words with confidence (mean token probability) and `start`/`end`; `audio_window_start/end`. Nemotron emits the previous sentence's "." with the next word, so a turn's leading punctuation is dropped and its first letter is capitalised
 - [x] `audio.py`: `mulaw` and any sample rate from 8 to 48 kHz, through soxr's streaming resampler (no clicks at packet boundaries)
@@ -190,7 +196,7 @@ Each phase ends with something that runs and a test that proves it.
    - It ended "…change fee be?" 0.16 s after the last word, and "…to Boston" after about 1.1 s.
    - But it also fires on a 0.7 s hesitation ("I was thinking …").
    - Clients choose the trade-off with `eot_threshold` (the hold time) or use eager mode. Suggested voice-agent defaults: `eager_eot_threshold=0.6`, `eot_threshold=0.9`.
-2. **Turn-final punctuation is lost.** Nemotron emits "." / "?" only when the next word starts, so `EndOfTurn` transcripts end without punctuation. Possible fixes for Phase 6: send the punctuation from the start of the next turn as a late correction, or read Nemotron's punctuation logits at EOU time.
+2. **Turn-final punctuation is lost.** Nemotron emits "." / "?" only when the next word starts, so `EndOfTurn` transcripts end without punctuation. Possible fixes for Phase 7: send the punctuation from the start of the next turn as a late correction, or read Nemotron's punctuation logits at EOU time.
 3. **The EOU model also fires in leading silence** (0.7 s into a stream). This is harmless: an `<EOU>` outside a turn is ignored.
 
 ### Phase 4 — Batched GPU scheduler (throughput)
@@ -235,7 +241,7 @@ Server, real-time clients (`bench/load_test.py --clients 1,8,16,24,32 --duration
 - **Word lag** = audio sent − end of a newly shown word. **End of turn** includes the hold time (`eot_threshold` 0.7 → +0.25 s after `<EOU>`) and the EOU model's own delay; it barely changes with load. **Processing lag** = audio sent − `audio_window_end`; it reads ~60 ms low (finding 9).
 - The "worst 5 s" column is the moment all clients connect within one second: their first chunks run eager (no graph), so a few rounds take 150–300 ms. Arrivals spread out in practice.
 - **Correctness:** batched output = one-stream-at-a-time output on 16/16 clips (staggered starts, EOU resets inside batches), with batched features and CUDA graphs on. All 70 tests pass (with models).
-- Per stage at 16 streams (`profile_step.py --split`, 64 ms round): encoder graphs (both models) 50 ms, decoding 6.6 ms, features 1.4 ms, result extraction 2.3 ms. The encoders are now the cost (TensorRT is Phase 7).
+- Per stage at 16 streams (`profile_step.py --split`, 64 ms round): encoder graphs (both models) 50 ms, decoding 6.6 ms, features 1.4 ms, result extraction 2.3 ms. The encoders are now the cost (TensorRT is Phase 8).
 
 #### Phase 4 findings
 1. **NeMo's per-stream result conversion made batching useless.** `conformer_stream_step` → `batched_hyps_to_hypotheses` loops over streams in Python with several GPU syncs each and copies every frame's full scores to the CPU. RNNT decoding went from 5 ms (1 stream) to 62 ms (8 streams); the encoder only from 30 to 31 ms. We now call `encoder.cache_aware_stream_step` and the label-looping `decoding_computer` directly and read the batched tensors ourselves: decoding is 4 ms at 8 streams, and a round 82 ms instead of 235 ms.
@@ -244,24 +250,97 @@ Server, real-time clients (`bench/load_test.py --clients 1,8,16,24,32 --duration
 4. **The encoders were launch-bound, so CUDA graphs pay off.** Eager vs graph, per model step: ASR 28 → 10 ms and EOU 21 → 3 ms at 1 stream; 37 → 32 and 19 → 8 ms at 16; 52 → 50 and 19 → 13 ms at 32. Output is bit-identical. A round at 16 streams went from 65/93 to 52/55 ms (p50/p95).
 5. **Heavy GPU runs crashed the dev laptop.** A sweep up to 128 streams (before finding 1 was fixed) brought the machine down: WHEA fatal hardware error + bugcheck `0x20001` HYPERVISOR_ERROR, under WSL2 GPU passthrough. It's below our code (hypervisor/driver/power), so: stop other GPU work first, start small, and use the guards (`batch_bench.py`: `--gpu-mem-fraction` caps GPU memory so it fails with OOM instead of spilling into shared memory, `--stop-ms`, `--pause`; `load_test.py`: ascending client counts, stops at the first errors or `--stop-lag-ms`). Runs up to 32 streams have been fine.
 6. **NeMo's CUDA-graph decoder re-captures its graphs whenever a batch is larger than any before** (`LabelLoopingState.need_reinit`), ~0.8 s *per model*. The first load test failed on this: as clients joined, batches grew 1 → 3 → 8 and three ~1.7 s rounds put streams 5 s behind (`TOO_FAR_BEHIND`), although typical rounds took 23 ms. Fixed by running the decoder once at the largest batch during warm-up. It also pre-allocates for 375 encoder frames × 10 symbols per row (~0.5 GB for Nemotron at 32 streams, which made the first 32-stream sweep run out of memory); we set `INITIAL_MAX_TIME = 8` (our steps have ≤ 3 frames; a longer input only re-captures once).
-7. **Mixed precision does not help here.** bf16: 15/16 clips identical to fp32 (0.53% WER vs fp32); fp16: 14/16 (0.79%). Neither is faster (eager, same session, step p50 at 1 / 16 streams: fp32 60 / 75 ms, bf16 77 / 72 ms, fp16 86 / 90 ms), because the encoders are launch-bound and autocast adds casts; it also rules out our fp32 CUDA graphs. Default stays fp32. Worth re-testing with TensorRT (Phase 7).
+7. **Mixed precision does not help here.** bf16: 15/16 clips identical to fp32 (0.53% WER vs fp32); fp16: 14/16 (0.79%). Neither is faster (eager, same session, step p50 at 1 / 16 streams: fp32 60 / 75 ms, bf16 77 / 72 ms, fp16 86 / 90 ms), because the encoders are launch-bound and autocast adds casts; it also rules out our fp32 CUDA graphs. Default stays fp32. Worth re-testing with TensorRT (Phase 8).
 8. **"Share of time in rounds" is not a capacity measure.** Streams arrive at different moments, so under load the scheduler steps whoever is ready in back-to-back small batches; it reaches 100% at 16 clients while rounds are 30 ms. Capacity shows in round time against the 160 ms budget, and in processing lag.
-9. **`audio_window_end` runs ~60 ms ahead of the audio received.** After the first 100 ms of audio (9 feature frames + 16 ms lookahead) the first step already outputs 2 encoder frames (160 ms); every later step keeps that 60 ms offset. It's the model's frame-timing convention (word times use it too), so client-side lags read ~60 ms low. Revisit with the Phase 6 latency evaluation.
+9. **`audio_window_end` runs ~60 ms ahead of the audio received.** After the first 100 ms of audio (9 feature frames + 16 ms lookahead) the first step already outputs 2 encoder frames (160 ms); every later step keeps that 60 ms offset. It's the model's frame-timing convention (word times use it too), so client-side lags read ~60 ms low. Revisit with the Phase 7 latency evaluation.
 
-### Phase 5 — Production hardening
+### Phase 5 — Swappable STT models and VAD + Smart Turn turn detection
+Goal: any streaming STT model plugs in through one adapter; end of turn comes from Silero VAD +
+Smart Turn for every model (plus the model's own end-of-utterance signal when it has one). The
+separate Parakeet EOU model is removed.
+
+**Model-neutral STT interface (`openflux/stt/`)**
+- [x] `stt/base.py`: `StreamingSTT` protocol. Per-stream state is owned by the caller; the adapter is shared and stateless. Batched `ingest(states, pcms)` / `step(states)`, `ready` / `done` / `backlog_seconds`, `close_input`, `warm_up(max_batch)`, `describe()`. Output per step: `SttUpdate(start, end, pieces, eou)` with `Piece(text, word_start, punct, time, prob)`: text pieces and times in seconds, no token ids or frames
+- [x] Capabilities in `SttInfo`: sample rate, audio per step, own end-of-utterance signal (yes/no), punctuation
+- [x] `stt/nemo/`: the current NeMo cache-aware RNNT code as the first adapter (features, `ModelRunner`, CUDA graphs, loading). Works for Nemotron streaming and other NeMo cache-aware RNNT models with settings only; a model with an `<EOU>`/`<EOB>` token reports it as `eou` (and resets its decoder, as that model family needs)
+- [x] `OPENFLUX_STT_BACKEND` (default `nemo`) picks the adapter from a registry; `OPENFLUX_ASR_MODEL` the model. A new model family = one adapter module, nothing else changes
+- [x] The scheduler, `/v2/listen`, the TurnManager and the demo only see the neutral types
+
+**Turn detection (`openflux/engine/`, `openflux/turn.py`)**
+- [x] Silero VAD (ONNX, CPU) on every stream, batched across streams each round: speech ≥ 0.5, silence < 0.35 (hysteresis); gives the silence length at each step
+- [x] Smart Turn v3.2 (ONNX CPU int8, BSD-2) runs once per pause: after 200 ms of VAD silence, on the last ≤ 8 s of the turn's audio, in a worker thread (never blocks GPU rounds); gives P(turn complete)
+- [x] Combining the signals into `end_of_turn_confidence` ("fastest for eager, more for final"):
+  - Smart Turn's probability (lowered if the last word is a filler/conjunction like "and", "um")
+  - the model's own end-of-utterance: 0.6 alone (eager range); with Smart Turn agreeing (P ≥ 0.5) at least 0.8; if Smart Turn says "incomplete", the average of the two. Only with Smart Turn off does VAD silence (≥ 200 ms) confirm it (finding 4)
+  - after any of these, confidence rises to 1.0 over 3 s of continued silence (fallback for "incomplete")
+  - silence alone (no decision yet) stays ≤ 0.45: eager possible, never `EndOfTurn`; `eot_timeout_ms` still applies
+  - `EndOfTurn` at `eot_threshold` (default 0.7), `EagerEndOfTurn` at `eager_eot_threshold`
+- [x] Remove the separate EOU model and its code (lockstep stepping, shared features check, EOU resets); `OPENFLUX_EOU_MODEL` goes away
+
+**Swap test, image, measurement**
+- [x] Swap test with settings only: Parakeet realtime EOU 120m as the main STT model (it has its own `<EOU>`)
+- [x] Nemotron with 80 ms chunks (`OPENFLUX_ASR_ATT_CONTEXT=70,0`), now possible without the EOU model: word lag vs capacity
+- [x] Models baked into the image at build time: **skipped**, it would not make starts faster (finding 8)
+- [x] Measure against Phase 4 on the same audio: end-of-turn latency, cut-offs on the hesitation clip, word lag, capacity (load test up to 32 clients)
+
+**Done when:** `three_turns.wav` still gives exactly 3 correct `EndOfTurn`s, end of turn after clearly finished sentences is well under the Phase 4 1.2 s, and swapping the main model is a settings change.
+
+**Done:** all three. Same three files, same laptop (RTX 5070 Ti Laptop 12 GB), `tools/stream_wav.py` (deterministic) and the live server give the same events.
+
+**Results.** End of turn, measured from the last word's end (`eot_threshold` 0.7, eager 0.5):
+
+| Turn | Phase 4 (Nemotron + EOU model) | Nemotron 160 ms | Nemotron 80 ms (`70,0`) | Parakeet EOU 120m as the STT |
+|---|---|---|---|---|
+| three_turns 1 "…flight to Boston" | ~1.2 s | **0.40 s** | **0.24 s** | 1.28 s (+ "Hi" as its own turn) |
+| three_turns 2 (0.7 s hesitation inside) | ~1.2 s, not cut | 1.28 s, not cut | 1.12 s, not cut | 1.20 s, not cut |
+| three_turns 3 "…change fee be" | ~1.2 s | 1.12 s | 1.04 s | 1.12 s |
+| two_turns (4 turns) | ~1.2 s | 0.32–0.56 s | 0.24–0.40 s | 0.48–0.56 s |
+
+When Smart Turn is confident (P ≥ 0.7) the turn ends 0.25–0.55 s after the last word; when it is unsure (P 0.45–0.55 on two of the synthetic questions here) the silence fallback ends it after ~1.1–1.3 s. Mid-sentence hesitations scored 0.01–0.04: no cut-offs. Calibrating on real conversations is Phase 7.
+
+Server, real-time clients (`bench/load_test.py --clients 1,8,16,24,32 --duration 30`, Nemotron 160 ms, same tracks as Phase 4; p50 / p95 in ms, Phase 4 in brackets):
+
+| Clients | Word lag | End of turn | Round p50 / p95 | Round p95, worst 5 s | Mean batch | Errors |
+|---|---|---|---|---|---|---|
+| 1 | 20 / 200 (40 / 200) | 340 / 448 (1200 / 1388) | 16 / 21 (23 / 28) | 208 | 1.0 | 0 |
+| 8 | 40 / 200 (40 / 200) | 300 / 1212 (1140 / 1560) | 14 / 19 (21 / 25) | 206 | 1.3 | 0 |
+| 16 | 40 / 200 (60 / 220) | 400 / 1898 (1260 / 1506) | 20 / 26 (30 / 43) | 209 | 2.2 | 0 |
+| 24 | 60 / 220 (80 / 260) | 400 / 1594 (1280 / 1560) | 35 / 39 (47 / 59) | 106 | 5.1 | 0 |
+| 32 | 80 / 240 (100 / 280) | 420 / 1420 (1280 / 1540) | 44 / 50 (57 / 64) | 164 | 9.2 | 0 |
+
+- **32 users at once, 0 errors, rounds 50 ms p95 against the 160 ms budget** (Phase 4: 64 ms): one STT model per round instead of two in lockstep; Silero VAD on CPU adds ~1 ms per round. GPU memory 6.8 GB at 32 (Phase 4: similar).
+- **End of turn p50 is 3–4× lower at every load.** The p95 tail (1.2–1.9 s) is the audio, not the load (finding 10).
+- Smart Turn under 16 clients: 71 calls in 30 s, queue wait p50 / p95 0.2 / 0.7 ms, run 38 / 47 ms (now in `GET /stats` → `smart_turn`). Two worker threads are far from busy.
+
+Other numbers: streaming = offline transcript on 73/73 LibriSpeech clips (WER 5.65%; at 80 ms 72/73, 6.00%, single stream 5.0× vs 7.8× real time); batched = solo on 8/8 clips; 78 tests pass with models.
+
+#### Phase 5 findings
+1. **Smart Turn needs zero padding at the START, and only the current turn's audio.** The model card says pad at the start; Pipecat's `inference.py` pads at the end. With end padding every clip scored ~0.95 (useless). Feeding the last 8 s regardless of turns pulled the previous turn in and dropped complete sentences to 0.10. Turn boundaries come from the TurnManager's own `EndOfTurn` (`end_turn`), not from Smart Turn's verdict: after a "Hi," pause (P 0.62, not an end) or a fallback end, the verdict-based boundary was wrong both ways.
+2. **STT word times lag the VAD by up to ~2 steps.** A word's time is when the model emitted it; "be" in "…fee be" was stamped 0.11 s after the VAD pause start, so a 0.1 s "already went on" window threw the verdict away. Now 0.35 s; a real resumption also resets the VAD silence.
+3. **Smart Turn runs once per pause, off the GPU path.** CPU int8: 82 ms median per call on 1 thread (2 threads: slower, 109 ms); the fp32 ("gpu") file: 118 ms on CPU, a little more accurate on some clips (`OPENFLUX_SMART_TURN_MODEL`). Results come back as their own event, so they never wait for the next step.
+4. **An EOU model's own end-of-utterance fires at hesitations.** As the main STT, Parakeet EOU emitted `<EOU>` after "I was thinking" and "…Friday morning"; letting "EOU + 200 ms VAD silence" end the turn split one turn into three. Now the model's EOU alone stays in the eager range; it becomes final only when Smart Turn agrees, and Smart Turn's "incomplete" (0.03) wins over it. (Fastest signal for eager, more evidence for final.)
+5. **With eager on, every `EndOfTurn` is announced by an `EagerEndOfTurn`**, also when confidence jumps past both thresholds at once (a confident Smart Turn verdict). Voice agents start the LLM on the eager event.
+6. **Smart Turn's weak spots on our clips**: a lone "Actually" followed by a 0.4 s pause scored 0.92 (a split turn; the fp32 model: 0.82), and two complete synthetic questions only 0.47–0.54. Both are inputs for Phase 7 calibration (threshold, filler list, maybe the fp32 model).
+7. **80 ms steps needed a NeMo detail.** At `70,0` the first chunk is one feature frame, so the pre-encode cache for the second step is shorter than the 9 frames the encoder needs; NeMo's own buffer left-pads it with zeros, our runner did not (crash). Fixed. 80 ms ends turns ~0.1–0.15 s sooner at +0.35% WER and twice the GPU steps per stream; 160 ms stays the default.
+8. **Baking models into the image would not make starts faster.** A start with the models volume filled takes ~17 s: imports 4.9 s, model load 8.9 s, VAD + Smart Turn 0.3 s, CUDA-graph warm-up 3.2 s; nothing is downloaded. Baking would add 2.3 GB per model to a 14 GB image and re-download on every rebuild. Only a brand-new machine's first start would gain. Changing `OPENFLUX_ASR_MODEL` in `.env` + restart already works; `scripts/download_models.py` pre-fetches.
+9. **A race in the scheduler (from Phase 2):** a stream announced `ClosedEvent` before leaving the active set, so a test could see it closed but still counted. It now leaves first.
+10. **The end-of-turn p95 tail comes from the audio, not the load.** Replaying the same 16 load-test tracks offline (no load, deterministic) gives the same spread: p50 400 / p95 1808 ms vs 400 / 1864 ms live at 16 clients. 13 of 67 turns took > 0.8 s; they are LibriSpeech audiobook excerpts, many cut mid-thought ("…that many phases of feeling"), where Smart Turn says "incomplete" and the 3 s silence fallback ends the turn. Conversational audio is the real test (Phase 7).
+11. **Live mic test: turns cut mid-word ("Hyder" | "abad", "Chen" | "nai") and then sentences merged.** Found by replaying sessions saved with `OPENFLUX_RECORD_DIR` (each session's audio + events). On mic speech Nemotron emits words up to ~0.8 s after they are spoken (any lookahead, even 560 ms; on the synthetic clips almost no delay, so the tests missed it), and can pause mid-word for a step. The VAD and Smart Turn were right ("…to Chennai" was complete and the audio silent), but the text was not out yet; the late pieces were then taken as the speaker resuming, which dropped the verdict, and only the slow fallback was left. Fixes: (a) **finalize**: when a turn is about to end, the TurnManager asks the engine to flush the STT as at end of input (`StreamingSTT.finalize`; the NeMo adapter runs its final step on a copy of the featurizer's held-back frames, then restarts the model at the same audio position for the next turn); the flush returns the whole last word and its punctuation at once (one extra step, ~20 ms), and EagerEndOfTurn/EndOfTurn go out on the complete text. Without finalize support: wait until no new text for one step. (b) Resumption is decided by the VAD hearing new speech after the judged pause, never by when the STT emits text. All recorded sessions now end once per sentence with the full text ("Can you book me a slide from Hyderabad to Chennai?"), ~0.55 s after the speech stops; live = replay. The demo page's default `eot_threshold` is now 0.7 (was 0.9).
+
+### Phase 6 — Production hardening
 - [ ] API keys (hashed, from env var or file) and per-key concurrency limits
 - [ ] Prometheus `/metrics`: active streams, step latency, queue depth, real-time factor, error counts
 - [ ] Structured JSON logs with `request_id`. Graceful shutdown: stop accepting connections, let live sessions finish
 - [ ] `mulaw` 8 kHz telephony input and resampling
 - [ ] TLS through a reverse proxy (Caddy/nginx) in a second compose file. WebSocket timeouts tuned
 
-### Phase 6 — Evaluation and SDK
+### Phase 7 — Evaluation and SDK
 - [ ] Eval harness: WER, end-of-turn latency (end of speech → `EndOfTurn`), false cutoffs (EndOfTurn in the middle of a sentence)
 - [ ] Calibrate the `p_eot` smoothing and default thresholds on conversational data
 - [ ] Optional: run the same audio through Deepgram Flux and compare side by side
 - [ ] A small Python client SDK plus an example voice-agent loop (e.g. a Pipecat transport)
 
-### Phase 7 — Later
+### Phase 8 — Later
 - Multilingual: `nvidia/nemotron-3.5-asr-streaming-0.6b` (language-ID prompt)
 - TensorRT / ONNX export for more streams per GPU
 - Several GPUs: one scheduler per GPU, and a load balancer that keeps each WebSocket on one GPU
@@ -280,12 +359,17 @@ openflux/
     app.py             FastAPI app, /health /ready /stats /v2/listen [P0→P4]
     session.py         per-connection session                [P2]
     scheduler.py       GPU inference loop + batching         [P2→P4 ✓]
-    turn.py            TurnManager state machine             [P3]
-    audio.py           decoding, resampling, mulaw           [P3/P5]
+    turn.py            TurnManager: turn events from STT + turn signals [P3→P5]
+    audio.py           decoding, resampling, mulaw           [P3]
+    stt/
+      base.py          model-neutral StreamingSTT interface   [P5]
+      __init__.py      adapter registry (OPENFLUX_STT_BACKEND) [P5]
+      nemo/            adapter, features, runner, loading     [P1→P5]
     engine/
-      features.py  model_runner.py  stream.py  models.py      [P1]
+      stream.py        Engine: STT adapter + VAD + Smart Turn [P5]
+      vad.py  smart_turn.py  build.py  replay.py              [P5]
   scripts/download_models.py                                 [P0]
-  tools/stream_wav.py                                        [P1]
+  tools/stream_wav.py                                        [P1→P5]
   bench/batch_bench.py  profile_step.py                      [P4 ✓]
   bench/load_test.py                                         [P4 ✓]
   client/  (browser demo, AudioWorklet)                      [P3]

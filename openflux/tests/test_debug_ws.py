@@ -44,8 +44,8 @@ def test_stream_round_trip(client):
         ws.send_bytes(audio_for([11, 12, 13]))
         ws.send_text(json.dumps({"type": "CloseStream"}))
         msgs = _drain(ws)
-    assert [m["tokens"] for m in msgs] == [[11], [12], [13]]
-    assert msgs[0]["type"] == "Tick" and msgs[0]["logp_eou"] is None  # -inf is not valid JSON
+    assert [m["pieces"] for m in msgs] == [["w11"], ["w12"], ["w13"]]
+    assert msgs[0]["type"] == "Tick" and msgs[0]["text"] == "w11" and msgs[0]["eou"] is False
     assert [m["start"] for m in msgs] == [0.0, 0.16, 0.32]
 
 

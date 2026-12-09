@@ -5,7 +5,8 @@ JSON text frames {"type": "CloseStream" | "ForceEndTurn" | "Configure"}.
 Server -> client: Connected, then TurnInfo events; Error / Warning / Configure{Success,Failure}.
 
 The TurnManager runs here on the event loop (cheap, pure Python); the Scheduler thread
-does all model work and delivers one TickEvent per 160 ms step.
+does all model work and delivers one TickEvent per STT step, plus a TurnSignalEvent when
+Smart Turn has judged a pause.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
 from typing import Optional
 
@@ -22,23 +24,23 @@ from pydantic import BaseModel, ValidationError
 from openflux.audio import AudioDecoder
 from openflux.protocol import (Configure, ConfigureFailure, ConfigureSuccess, Connected, Error, ListenParams,
                                TurnInfo, Warning, Word, merge_thresholds)
-from openflux.scheduler import ClosedEvent, ErrorEvent, Scheduler, SchedulerFull, TickEvent
+from openflux.scheduler import ClosedEvent, ErrorEvent, Scheduler, SchedulerFull, TickEvent, TurnSignalEvent
 from openflux.session import Session
 from openflux.turn import ConfidenceConfig, TickIn, TurnEventOut, TurnManager, TurnParams
 
 log = logging.getLogger(__name__)
 
 
-def tick_to_input(tick, frame_seconds: float) -> TickIn:
-    a = tick.asr
-    return TickIn(
-        start=a.frame_start * frame_seconds,
-        end=(a.frame_start + a.n_frames) * frame_seconds,
-        tokens=list(a.tokens),
-        token_probs=list(a.token_probs),
-        token_times=[f * frame_seconds for f in a.token_frames],
-        eou=bool(tick.eou_emitted or tick.eob_emitted),
-    )
+def tick_to_input(tick) -> TickIn:
+    u = tick.stt
+    return TickIn(start=u.start, end=u.end, pieces=list(u.pieces), eou=bool(u.eou),
+                  vad_silence_s=float(tick.vad_silence_s), final=bool(getattr(u, "final", False)))
+
+
+def confidence_config(s, finalize: bool = False) -> ConfidenceConfig:
+    return ConfidenceConfig(model_eou_confidence=s.model_eou_confidence, stop_s=s.turn_stop_ms / 1000,
+                            turn_signals=bool(s.smart_turn), finalize=finalize,
+                            fallback_s=s.turn_fallback_seconds)
 
 
 def _turn_params(p) -> TurnParams:
@@ -57,10 +59,37 @@ class ListenConnection:
         self.params: Optional[ListenParams] = None
         self.tm: Optional[TurnManager] = None
         self.session: Optional[Session] = None
+        self.query: dict = {}
+        self.recorded_events: Optional[list] = [] if settings.record_dir else None
 
     # ---- output --------------------------------------------------------------------------------
     async def send(self, msg: BaseModel) -> None:
-        await self.ws.send_text(msg.model_dump_json(exclude_none=False))
+        text = msg.model_dump_json(exclude_none=False)
+        if self.recorded_events is not None:
+            self.recorded_events.append(text)
+        await self.ws.send_text(text)
+
+    def _save_recording(self) -> None:
+        """OPENFLUX_RECORD_DIR: <request_id>.wav (decoded 16 kHz audio) + .json (query + events)."""
+        import os
+        import wave
+
+        import numpy as np
+
+        if self.session is None or not self.session.recording:
+            return
+        d = self.settings.record_dir
+        os.makedirs(d, exist_ok=True)
+        base = os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}-{self.request_id[:8]}")
+        pcm = np.concatenate(self.session.recording)
+        with wave.open(base + ".wav", "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(self.scheduler.sample_rate)
+            w.writeframes((np.clip(pcm, -1, 1) * 32767).astype("<i2").tobytes())
+        with open(base + ".json", "w", encoding="utf-8") as f:
+            json.dump({"query": self.query, "events": [json.loads(e) for e in self.recorded_events]}, f, indent=1)
+        log.info("recorded session %s -> %s.wav (%.1f s)", self.request_id, base, pcm.size / self.scheduler.sample_rate)
 
     def _ids(self) -> dict:
         ids = {"request_id": self.request_id, "sequence_id": self.seq}
@@ -68,7 +97,11 @@ class ListenConnection:
         return ids
 
     async def send_turn_events(self, events: list[TurnEventOut]) -> None:
+        if self.tm is not None and self.tm.take_finalize_request() and self.session is not None:
+            self.session.finalize()
         for e in events:
+            if e.event == "EndOfTurn" and self.session is not None:
+                self.session.end_turn(e.audio_window_end)  # Smart Turn judges only the next turn's audio
             data = {k: v for k, v in vars(e).items() if k != "words"}
             if data["trigger"] is None:
                 data.pop("trigger")
@@ -83,7 +116,7 @@ class ListenConnection:
     async def run(self) -> None:
         await self.ws.accept()
         s = self.settings
-        query = dict(self.ws.query_params)  # repeated keys (e.g. keyterm): last one wins; unsupported anyway
+        query = self.query = dict(self.ws.query_params)  # repeated keys (e.g. keyterm): last one wins; unsupported anyway
         try:
             self.params = ListenParams(**{"eot_threshold": s.default_eot_threshold,
                                           "eot_timeout_ms": s.default_eot_timeout_ms, **query})
@@ -98,8 +131,10 @@ class ListenConnection:
             self.session = Session(self.scheduler, decoder=decoder)
         except SchedulerFull as e:
             return await self.error("AT_CAPACITY", str(e), 1013)
-        self.tm = TurnManager(self.engine, _turn_params(self.params),
-                              ConfidenceConfig(eou_confidence=s.eou_confidence, eou_ramp_s=s.eou_ramp_seconds))
+        if s.record_dir:
+            self.session.recording = []
+        self.tm = TurnManager(_turn_params(self.params),
+                              confidence_config(s, finalize=bool(getattr(self.engine, "can_finalize", False))))
         await self.send(Connected(**self._ids()))
         for unsupported in ("keyterm", "language_hint", "redact", "numerals", "profanity_filter"):
             if unsupported in query:
@@ -126,6 +161,11 @@ class ListenConnection:
         finally:
             if drain is not None:
                 drain.cancel()
+            if s.record_dir:
+                try:
+                    self._save_recording()
+                except Exception as e:  # noqa: BLE001 - debugging aid only
+                    log.warning("could not save the recording: %s: %s", type(e).__name__, e)
 
     async def _drain(self) -> None:
         """Read and discard client frames after CloseStream until the client disconnects."""
@@ -176,11 +216,13 @@ class ListenConnection:
             "eot_timeout_ms": p.eot_timeout_ms}))
 
     async def _pump(self) -> None:
-        fs = self.engine.frame_seconds
         while True:
             ev = await self.session.next_event()
             if isinstance(ev, TickEvent):
-                await self.send_turn_events(self.tm.on_tick(tick_to_input(ev.tick, fs)))
+                await self.send_turn_events(self.tm.on_tick(tick_to_input(ev.tick)))
+            elif isinstance(ev, TurnSignalEvent):
+                sig = ev.signal
+                await self.send_turn_events(self.tm.on_turn_signal(sig.p_complete, sig.pause_start, sig.audio_end))
             elif isinstance(ev, ErrorEvent):
                 await self.send(Error(sequence_id=self._ids()["sequence_id"], code=ev.code,
                                       description=ev.description))

@@ -20,10 +20,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
-from bench.batch_bench import STEP, load_clips, sync  # noqa: E402
+from bench.batch_bench import STEP, load_clips, make_engine, sync  # noqa: E402
 from openflux.config import Settings  # noqa: E402
-from openflux.engine.models import load_all  # noqa: E402
-from openflux.engine.stream import Engine  # noqa: E402
+from openflux.stt import load_stt  # noqa: E402
 
 
 def split(engine, run, args) -> None:
@@ -43,15 +42,16 @@ def split(engine, run, args) -> None:
             return out
         return wrapper
 
-    for role, runner in (("asr", engine.asr), ("eou", engine.eou)):
-        m = runner.model
-        m.encoder.cache_aware_stream_step = timed(f"{role} encoder", m.encoder.cache_aware_stream_step)
-        for impl in ("cuda_graphs_impl", "torch_impl"):
-            setattr(runner.decoder, impl, timed(f"{role} rnnt decode", getattr(runner.decoder, impl)))
-        runner._collect = timed(f"{role} _collect", runner._collect)
-    from openflux.engine import model_runner
-    model_runner._EncoderGraph.run = timed("encoder graphs", model_runner._EncoderGraph.run)  # both models
-    engine.featurizer.push_many = timed("features", engine.featurizer.push_many)
+    runner = engine.stt.runner
+    m = runner.model
+    m.encoder.cache_aware_stream_step = timed("encoder", m.encoder.cache_aware_stream_step)
+    for impl in ("cuda_graphs_impl", "torch_impl"):
+        setattr(runner.decoder, impl, timed("rnnt decode", getattr(runner.decoder, impl)))
+    runner._collect = timed("_collect", runner._collect)
+    from openflux.stt.nemo import runner as runner_mod
+    runner_mod._EncoderGraph.run = timed("encoder graphs", runner_mod._EncoderGraph.run)
+    engine.stt.featurizer.push_many = timed("features", engine.stt.featurizer.push_many)
+    engine.vad.process = timed("silero vad", engine.vad.process)
     sync()
     t0 = time.perf_counter()
     run(5, args.rounds)
@@ -75,8 +75,7 @@ def main() -> None:
 
     if torch.cuda.is_available():
         torch.cuda.set_per_process_memory_fraction(0.5)
-    engine = Engine(load_all(s.asr_model, s.eou_model, s.device, list(s.asr_att_context)), precision=args.precision,
-                    cuda_graphs=bool(args.cuda_graphs), max_batch=max(1, args.streams))
+    engine = make_engine(load_stt(s), s, args.precision, bool(args.cuda_graphs), max(1, args.streams))
     engine.warm_up(args.streams)
     speech = np.concatenate([a for _, a in load_clips(8)])
     streams = [engine.new_stream() for _ in range(args.streams)]
