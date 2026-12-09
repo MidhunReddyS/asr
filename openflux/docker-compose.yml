@@ -1,0 +1,23 @@
+services:
+  openflux:
+    build:
+      context: .
+      args:
+        TORCH_CUDA: ${TORCH_CUDA:-cu128}   # set TORCH_CUDA=cu126 for pre-Volta GPUs (e.g. GTX 10xx)
+    image: openflux:dev
+    ports:
+      - "8000:8000"
+    env_file: .env
+    volumes:
+      - models:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  models:
