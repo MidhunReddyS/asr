@@ -1,6 +1,8 @@
 # torch is installed separately from the CUDA 12.8 index (see Dockerfile).
-# Verified with both models in Phase 0 (2026-12-09). Upgrade deliberately, re-run tools/inspect_models.py.
-nemo_toolkit[asr]==2.5.0
+# 3.0.0 (2026-08) is the first with multilingual prompt models (EncDecRNNTBPEModelWithPrompt:
+# nvidia/nemotron-3.5-asr-streaming-0.6b). Upgrade deliberately: our runner uses NeMo's encoder and
+# label-looping decoder directly; re-run the model tests (OPENFLUX_MODEL_TESTS=1) after a change.
+nemo_toolkit[asr]==3.0.0
 # pyarrow 26 needs NumPy 2, but NeMo 2.5.0 keeps NumPy 1.26 (found in the Phase 0 Docker test).
 pyarrow<26
 soxr>=0.3          # streaming resampler for non-16 kHz client audio
@@ -10,3 +12,4 @@ numpy
 soundfile>=0.12
 prometheus-client>=0.20
 pytest>=8
+jiwer>=3.0        # WER in tools/eval_parity.py (NeMo 3 no longer pulls it in)

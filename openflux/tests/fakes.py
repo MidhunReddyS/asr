@@ -7,6 +7,8 @@ check it comes back to the right session, in order. `special_tokens=True` (turn 
   EOU (999)    = a silent step in which the STT model's own end-of-utterance fires
   DONE (998)   = a silent step after which Smart Turn says "complete" (p = 0.95), delivered
                  as a turn signal like the real engine does
+  LANG (997)   = a silent step in which a multilingual model recognises `engine.detected`
+`languages=[...]` makes the engine multilingual (stt.info.languages, new_stream(language=)).
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ SR = 16000
 SILENCE = 0
 EOU = 999
 DONE = 998
+LANG = 997
 STEP_S = 0.16
 
 
@@ -37,8 +40,9 @@ def token_ids(tick) -> list[int]:
 
 
 class FakeStream:
-    def __init__(self, engine: "FakeEngine"):
+    def __init__(self, engine: "FakeEngine", language=None):
         self.engine = engine
+        self.language = language
         self.buf = np.zeros(0, dtype=np.float32)
         self.input_closed = False
         self.t = 0.0
@@ -62,7 +66,7 @@ class FakeStream:
         if self.engine.step_delay:
             time.sleep(self.engine.step_delay)
         self.engine.log.append((id(self), token))
-        special = self.engine.special_tokens and token in (SILENCE, EOU, DONE)
+        special = self.engine.special_tokens and token in (SILENCE, EOU, DONE, LANG)
         start, self.t = self.t, self.t + STEP_S
         if special:
             pause_start = start - self.silence
@@ -73,7 +77,8 @@ class FakeStream:
         else:
             self.silence = 0.0
             pieces = [Piece(text=f"w{token}", word_start=True, punct=False, time=start, prob=0.9)]
-        stt = SimpleNamespace(start=start, end=self.t, pieces=pieces, eou=special and token == EOU)
+        stt = SimpleNamespace(start=start, end=self.t, pieces=pieces, eou=special and token == EOU,
+                              language=self.engine.detected if special and token == LANG else None)
         return SimpleNamespace(stt=stt, vad_silence_s=self.silence)
 
     @property
@@ -89,8 +94,14 @@ class FakeEngine:
     sample_rate = SR
     step_seconds = STEP_S
 
-    def __init__(self, step_delay: float = 0.0, fail_on: tuple[int, ...] = (), special_tokens: bool = False):
-        self.special_tokens = special_tokens  # interpret SILENCE / EOU / DONE (turn tests)
+    def __init__(self, step_delay: float = 0.0, fail_on: tuple[int, ...] = (), special_tokens: bool = False,
+                 languages=None, default_language=None, detected="te-IN"):
+        self.special_tokens = special_tokens  # interpret SILENCE / EOU / DONE / LANG (turn tests)
+        if languages is not None:  # multilingual, like a NemoStreamingSTT with a prompt model
+            self.stt = SimpleNamespace(info=SimpleNamespace(languages=list(languages),
+                                                            default_language=default_language))
+        self.detected = detected
+        self.opened_languages: list = []  # language passed to each new_stream()
         self.step_delay = step_delay
         self.fail_on = set(fail_on)
         self.log: list[tuple[int, int]] = []  # (stream id, token) in global step order
@@ -109,8 +120,9 @@ class FakeEngine:
         for s, p in zip(streams, pcms):
             s.ingest(p)
 
-    def new_stream(self) -> FakeStream:
-        return FakeStream(self)
+    def new_stream(self, language=None) -> FakeStream:
+        self.opened_languages.append(language)
+        return FakeStream(self, language)
 
     def step_streams(self, streams: list[FakeStream]) -> list:
         """Like Engine.step_streams: one result per stream, an Exception for a stream that failed."""

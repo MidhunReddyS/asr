@@ -7,22 +7,28 @@ Covers Nemotron Speech Streaming and other NeMo cache-aware conformer RNNT model
   * a model with an <EOU>/<EOB> token reports it as `SttUpdate.eou`; the marker is removed
     from the text, and the decoder context is reset afterwards (that model family stops
     emitting otherwise, Phase 1)
+  * multilingual prompt models (Nemotron 3.5 ASR Streaming): each stream gets a language
+    prompt ("hi-IN", "auto", ...); language tags the model writes (<hi-IN>) are removed from
+    the text and reported as `SttUpdate.language`
 """
 
 from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass, field
+import re
 from typing import Optional, Sequence
 
 import numpy as np
 
-from openflux.stt.base import Piece, Result, SttInfo, SttUpdate
+from openflux.stt.base import Piece, Result, SttInfo, SttUpdate, resolve_language
 from openflux.stt.nemo.features import StreamingFeaturizer
 from openflux.stt.nemo.models import boost_phrases_from, load
 from openflux.stt.nemo.runner import ModelRunner, ModelStreamState
 
 _PUNCT = set(".,?!:;")
+_LANG_TAG = re.compile(r"^<([a-z]{2,3}(?:-[A-Za-z0-9]{2,4})*)>$")
+
 
 
 @dataclass
@@ -35,7 +41,7 @@ class NemoState:
 
 class NemoStreamingSTT:
     def __init__(self, model, info, device: str, precision: str = "fp32", cuda_graphs: bool = False,
-                 max_batch: int = 64, name: Optional[str] = None):
+                 max_batch: int = 64, name: Optional[str] = None, default_language: Optional[str] = None):
         self.model = model
         self.model_info = info
         self.device = device
@@ -49,10 +55,18 @@ class NemoStreamingSTT:
         # The model's own end-of-utterance markers (<EOU> end of turn, <EOB> end of backchannel).
         self._eou_ids = {vocab.index(t) for t in ("<EOU>", "<EOB>") if t in vocab}
         self._special = {i for i, p in enumerate(vocab) if p.startswith("<") and p.endswith(">")}
+        # Language tags (<hi-IN>) of a multilingual model: removed from the text like every <...>
+        # token, and reported as the recognised language.
+        self._lang_tags = {i: m.group(1) for i, p in enumerate(vocab) if (m := _LANG_TAG.match(p))}
+        languages = list(self.runner.prompt_dict)
+        default = None
+        if languages:
+            want = default_language or ("auto" if "auto" in self.runner.prompt_dict else languages[0])
+            default = resolve_language(want, languages, None)
         self.info = SttInfo(
             backend="nemo", model=name or info.name, sample_rate=self.featurizer.sample_rate,
             step_seconds=self.runner.shape.shift * info.window_stride_s, has_eou=bool(self._eou_ids),
-            punctuation=any(self._punct), details={})
+            punctuation=any(self._punct), languages=languages, default_language=default, details={})
 
     # ---- construction -----------------------------------------------------------------------
     @classmethod
@@ -61,13 +75,19 @@ class NemoStreamingSTT:
         boost = dict(boost_phrases=phrases, boost_alpha=s.boost_alpha) if phrases else {}
         model, info, device = load(s.asr_model, s.device, list(s.asr_att_context), **boost)
         stt = cls(model, info, device, precision=s.precision, cuda_graphs=s.cuda_graphs,
-                  max_batch=s.max_batch, name=s.asr_model)
+                  max_batch=s.max_batch, name=s.asr_model, default_language=s.default_language or None)
         stt.boost = {"phrases": len(phrases), "alpha": s.boost_alpha} if phrases else None
         return stt
 
     # ---- StreamingSTT --------------------------------------------------------------------------
-    def new_state(self) -> NemoState:
-        return NemoState(feat=self.featurizer.new_state(), run=self.runner.new_state())
+    def new_state(self, language: Optional[str] = None) -> NemoState:
+        prompt = None
+        if self.info.languages:
+            lang = resolve_language(language, self.info.languages, self.info.default_language)
+            prompt = self.runner.prompt_dict[lang]
+        elif language is not None:
+            raise ValueError(f"{self.info.model} is a single-language model; no language can be chosen")
+        return NemoState(feat=self.featurizer.new_state(), run=self.runner.new_state(prompt))
 
     def ingest(self, states: Sequence[NemoState], pcms: Sequence[np.ndarray]) -> None:
         frames = self.featurizer.push_many([(s.feat, p) for s, p in zip(states, pcms)])
@@ -108,7 +128,9 @@ class NemoStreamingSTT:
         pieces = [Piece(text=self._text[t], word_start=self._word_start[t], punct=self._punct[t],
                         time=round(f * fs, 3), prob=float(p))
                   for t, p, f in zip(o.tokens, o.token_probs, o.token_frames) if t not in self._special]
-        return SttUpdate(start=o.frame_start * fs, end=(o.frame_start + o.n_frames) * fs, pieces=pieces, eou=eou)
+        tags = [self._lang_tags[t] for t in o.tokens if t in self._lang_tags]
+        return SttUpdate(start=o.frame_start * fs, end=(o.frame_start + o.n_frames) * fs, pieces=pieces, eou=eou,
+                         language=tags[-1] if tags else None)
 
     def finalize(self, states: Sequence[NemoState],
                  until: Optional[Sequence[Optional[float]]] = None) -> list[Result]:
@@ -151,6 +173,7 @@ class NemoStreamingSTT:
                 self.runner.add_frames(s.run, tail)
         pieces: list[list[Piece]] = [[] for _ in states]
         eous = [False] * len(states)
+        langs: list[Optional[str]] = [None] * len(states)
         errors: list[Optional[Exception]] = [None] * len(states)
         while True:
             todo = [i for i, s in enumerate(states) if errors[i] is None and s.run.pending.shape[1] > 0]
@@ -164,6 +187,7 @@ class NemoStreamingSTT:
                 up = self._update(o)
                 pieces[i] += up.pieces
                 eous[i] |= up.eou
+                langs[i] = up.language or langs[i]
         results: list[Result] = []
         for i, s in enumerate(states):
             if errors[i] is not None:
@@ -180,7 +204,8 @@ class NemoStreamingSTT:
                 self.runner.add_frames(run, keeps[i])
             # The zero frames fall in the part the encoder drops: its outputs start at restart_at.
             run.frames_out = restart_at[i] // self.model_info.subsampling_factor
-            results.append(SttUpdate(start=starts[i], end=end, pieces=pieces[i], eou=eous[i], final=True))
+            results.append(SttUpdate(start=starts[i], end=end, pieces=pieces[i], eou=eous[i], final=True,
+                                     language=langs[i]))
         return results
 
     def warm_up(self, max_batch: int) -> None:

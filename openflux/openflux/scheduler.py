@@ -184,16 +184,17 @@ class Scheduler:
             self._thread.join(timeout)
 
     # ---- session-facing API (any thread) ---------------------------------------------------------
-    def open(self, emit: Emit) -> int:
+    def open(self, emit: Emit, **stream_options) -> int:
         """Register a stream. Raises SchedulerFull at capacity. `emit` is called from the
-        scheduler thread and must be thread-safe (e.g. loop.call_soon_threadsafe)."""
+        scheduler thread and must be thread-safe (e.g. loop.call_soon_threadsafe).
+        `stream_options` go to engine.new_stream (e.g. language=...)."""
         with self._lock:
             if len(self._slots) >= self.max_streams:
                 self.stats.rejected_full += 1
                 raise SchedulerFull(f"server is at capacity ({self.max_streams} streams)")
             sid = next(self._ids)
             # Stream creation allocates small GPU tensors; safe from any thread.
-            self._slots[sid] = _Slot(id=sid, stream=self.engine.new_stream(), emit=emit)
+            self._slots[sid] = _Slot(id=sid, stream=self.engine.new_stream(**stream_options), emit=emit)
             self.stats.active_streams = len(self._slots)
         return sid
 

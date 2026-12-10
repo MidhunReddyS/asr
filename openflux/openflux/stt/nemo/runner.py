@@ -36,6 +36,7 @@ class ModelStreamState:
     step: int = 0
     dec: object = None  # RNNT decoder state (NeMo LabelLoopingStateItem); None = start of sequence
     frames_out: int = 0  # encoder frames produced so far (80 ms each)
+    prompt: Optional[int] = None  # language-prompt index (multilingual prompt models), else None
 
 
 @dataclass
@@ -56,6 +57,35 @@ class _Shape:
 
 
 _DTYPES = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}
+
+
+def prompt_dictionary(model) -> dict[str, int]:
+    """Language code -> prompt index for a NeMo prompt-conditioned model, else {}."""
+    defaults = model.cfg.get("model_defaults", None) or {}
+    pd = defaults.get("prompt_dictionary", None) or {}
+    if not pd:
+        return {}
+    if not (getattr(model, "concat", False) and hasattr(model, "prompt_kernel")):
+        raise ValueError(
+            f"{type(model).__name__} has a prompt_dictionary but no prompt projection (prompt_kernel); "
+            "a NeMo version with EncDecRNNTBPEModelWithPrompt (>= 3.0) is needed to run it")
+    return {str(k): int(v) for k, v in pd.items()}
+
+
+def _decode(decoder, enc: torch.Tensor, enc_len: torch.Tensor, prev):
+    """Label-looping RNNT decode of encoder output [B, D, T]. Returns (hyps, alignments, state).
+
+    NeMo 2.x returns (hyps, alignments, state): alignments hold every step (blanks included) with
+    labels / timestamps / logits. NeMo 3.x returns (hyps, state) and, with preserve_alignments,
+    records every step (blanks included) with logits in hyps itself (transcript / timestamps /
+    logits), so hyps serves as the alignments."""
+    out = decoder(x=enc.transpose(1, 2), out_len=enc_len, prev_batched_state=prev)
+    if len(out) == 3:
+        return out
+    hyps, state = out
+    if getattr(hyps, "logits", None) is None or not getattr(hyps, "with_blank_steps", False):
+        raise ValueError("NeMo decoder records no per-step logits: preserve_alignments=True is needed")
+    return hyps, hyps, state
 
 
 def graph_buckets(max_batch: int) -> list[int]:
@@ -163,11 +193,20 @@ class ModelRunner:
         use = cuda_graphs and precision == "fp32" and self.device.type == "cuda"
         self.graph_buckets: Optional[list[int]] = graph_buckets(max_batch) if use else None
         self._graphs: dict[int, _EncoderGraph] = {}
+        # Multilingual "prompt" models (NeMo EncDecRNNTBPEModelWithPrompt, e.g. Nemotron 3.5 ASR):
+        # a one-hot language ID is concatenated to every encoder output frame and projected back
+        # (model.prompt_kernel) before decoding. NeMo does this in forward() / conformer_stream_step
+        # for ONE language per call; we call the encoder directly, so we do it here, per stream.
+        self.prompt_dict: dict[str, int] = prompt_dictionary(model)
+        self.num_prompts = int(getattr(model, "num_prompts", 0) or 0)
 
     # ---- state -------------------------------------------------------------------------------
-    def new_state(self) -> ModelStreamState:
+    def new_state(self, prompt: Optional[int] = None) -> ModelStreamState:
+        if self.prompt_dict and prompt is None:
+            raise ValueError("this model needs a language prompt index for every stream")
         c1, c2, c3 = self.model.encoder.get_initial_cache_state(batch_size=1)
-        return ModelStreamState(c1, c2, c3, pending=torch.zeros(self.n_feat, 0, device=self.device))
+        return ModelStreamState(c1, c2, c3, pending=torch.zeros(self.n_feat, 0, device=self.device),
+                                prompt=prompt)
 
     def reset_decoder(self, st: ModelStreamState) -> None:
         """Forget encoder + decoder context but keep the feature history and step timing.
@@ -285,6 +324,8 @@ class ModelRunner:
                     keep_all_outputs=final,
                     drop_extra_pre_encoded=0 if first else self.shape.drop_extra,
                 )
+            if self.prompt_dict:
+                enc = self._apply_prompts(enc, sts)
             prev = [st.dec for st in sts]
             merged = self.decoder.merge_to_batched_state(prev) if any(d is not None for d in prev) else None
             if merged is not None:
@@ -292,7 +333,7 @@ class ModelRunner:
                 # previous decoded length: added in the torch path, SUBTRACTED in the CUDA-graph path.)
                 # We count frames ourselves (frames_out). merged is our own freshly stacked copy.
                 merged.decoded_lengths.zero_()
-            hyps, ali, state = self.decoder(x=enc.transpose(1, 2), out_len=enc_len, prev_batched_state=merged)
+            hyps, ali, state = _decode(self.decoder, enc, enc_len, merged)
         if self.precision != "fp32":  # keep the stored caches in fp32 so batches never mix dtypes
             c1, c2 = c1.float(), c2.float()
         outs, n_frames = self._collect(hyps, ali, enc_len, [st.frames_out for st in sts])
@@ -305,6 +346,16 @@ class ModelRunner:
             st.dec = dec
             st.frames_out += int(n_frames[k])
         return outs
+
+    def _apply_prompts(self, enc: torch.Tensor, sts: list[ModelStreamState]) -> torch.Tensor:
+        """enc [B, D, T] -> same shape, each row conditioned on its stream's language. Same maths
+        as NeMo's EncDecRNNTBPEModelWithPrompt.forward, with one prompt index per row."""
+        idx = torch.tensor([st.prompt for st in sts], dtype=torch.long, device=enc.device)
+        x = enc.transpose(1, 2)  # [B, T, D]
+        onehot = torch.nn.functional.one_hot(idx, self.num_prompts).to(x.dtype)  # [B, P]
+        prompt = onehot[:, None, :].expand(-1, x.shape[1], -1)
+        out = self.model.prompt_kernel(torch.cat([x, prompt], dim=-1)).to(x.dtype)
+        return out.transpose(1, 2)
 
     def _graph_for(self, b: int, n_in: int) -> Optional[_EncoderGraph]:
         """The captured graph for a steady-state batch of b streams (captured now if needed)."""
@@ -355,7 +406,7 @@ class ModelRunner:
         n = ali.current_lengths
         width = max(int(n.max()), 1)
         logp = torch.log_softmax(ali.logits[:, :width].float(), dim=-1)  # log domain: no float32 underflow
-        labels = ali.labels[:, :width]
+        labels = (ali.labels if hasattr(ali, "labels") else ali.transcript)[:, :width]
         tok_logp = logp.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
         cols = [labels, ali.timestamps[:, :width], tok_logp]
         # one device->host copy for the whole batch
@@ -376,7 +427,7 @@ class ModelRunner:
         keep = lab != self.blank_id
         tokens = lab[keep].tolist()
         # Alignments are the source of truth; cross-check with the decoder's own transcript.
-        ys = h_tok[i, : h_len[i]].tolist()
+        ys = [t for t in h_tok[i, : h_len[i]].tolist() if t != self.blank_id]  # NeMo 3: blank steps included
         if ys != tokens:  # a disagreement would silently corrupt transcripts
             raise RuntimeError(f"alignment tokens {tokens} != transcript {ys}")
         if k and (ts.min() < 0 or ts.max() >= n_frames):

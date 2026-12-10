@@ -79,7 +79,8 @@ What this changes in the design:
 | `eager_eot_threshold` | unset | 0.3–0.9, ≤ `eot_threshold`. Turns on `EagerEndOfTurn` / `TurnResumed` |
 | `eot_timeout_ms` | `5000` | 500–60000. `EndOfTurn` (trigger `timeout`) after this long without new words |
 | `model` | `flux-general-en` | Accepted for compatibility; ignored |
-| `keyterm`, `language_hint`, `redact`, `numerals`, `profanity_filter` | — | Not supported: the server sends `Warning UNSUPPORTED_PARAMETER` and ignores them |
+| `language_hint` | server default | Multilingual models only: the stream's language (`hi-IN`, or `hi` for its first locale; several = auto-detect). Unknown → `Error BAD_REQUEST`. Single-language models: `Warning UNSUPPORTED_PARAMETER` |
+| `keyterm`, `redact`, `numerals`, `profanity_filter` | — | Not supported: the server sends `Warning UNSUPPORTED_PARAMETER` and ignores them |
 
 **Client → server:** binary audio frames (any size) and JSON text frames:
 - `{"type":"CloseStream"}`: flush, send the final events, then the server closes the socket.
@@ -367,10 +368,31 @@ Other numbers: streaming = offline transcript on 73/73 LibriSpeech clips (WER 5.
 21. The set is TTS with exact labels; hesitations are silences inserted at word boundaries. Real speakers hesitate with fillers and drawn-out syllables, so treat the cutoff numbers as relative, and re-check with recorded conversations.
 
 ### Phase 8 — Later
-- Multilingual: `nvidia/nemotron-3.5-asr-streaming-0.6b` (language-ID prompt)
+- Multilingual: done (2026-12-10), see "Multilingual models" below; still to measure on the server
 - TensorRT / ONNX export for more streams per GPU
 - Several GPUs: one scheduler per GPU, and a load balancer that keeps each WebSocket on one GPU
 - Custom vocabulary / keyword boosting
+
+### Multilingual models (2026-12-10)
+- `nvidia/nemotron-3.5-asr-streaming-0.6b`: same cache-aware FastConformer-RNNT as Nemotron 0.6b, 40
+  language-locales, plus a **language-ID prompt**: a one-hot language index is concatenated to every
+  encoder output frame and projected back (`prompt_kernel`) before decoding. NeMo 3.0
+  (`EncDecRNNTBPEModelWithPrompt`) does this in `forward()` / `conformer_stream_step` for one language
+  per call. Our runner calls the encoder directly (batching, CUDA graphs), so it applies the prompt
+  itself, **one language per stream** in the same batch (`ModelRunner._apply_prompts`, unit-tested
+  against NeMo's formula). The encoder and its CUDA graphs are unchanged; the prompt step runs eagerly.
+- Language per connection: `language_hint` → `Session(language=)` → `Engine.new_stream` →
+  `StreamingSTT.new_state(language=)`. Default `OPENFLUX_DEFAULT_LANGUAGE` (empty = `auto` if the model has it).
+- `<xx-XX>` language tags the model writes are removed from the text and reported as `TurnInfo.language`.
+- NeMo pinned to **3.0.0** (2.5.0 can't build the prompt model). 3.0's label-looping decoder returns
+  `(hyps, state)` and keeps the per-step alignments (blanks, logits) in `hyps`; `runner._decode` handles
+  both versions. Verified on the dev laptop (cu126 image, English Nemotron): all model tests pass, and
+  streaming = offline on **73/73** LibriSpeech clips (5.65% WER), as on 2.5.0. The prompt path ran end to
+  end on the real model with a stand-in projection (`test_multilingual_prompt_path_end_to_end`): two
+  streams in one batch, each with its own language.
+- **Not yet verified:** the model itself, because Hugging Face was unreachable from the dev laptop. Run
+  `tools/check_multilingual.py` on the server (streaming must equal offline transcribe(), as in Phase 1)
+  and record capacity. Indian-language coverage (Telugu etc.) is not confirmed: `/ready` lists the codes.
 
 ---
 

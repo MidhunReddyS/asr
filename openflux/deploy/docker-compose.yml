@@ -1,0 +1,26 @@
+# Server deployment: runs the prebuilt image from a registry (no source code, no build).
+# Put this file and a .env (copied from ../.env.example) in one folder on the server, set
+# OPENFLUX_IMAGE in .env (e.g. youruser/openflux:latest), then:
+#   docker compose up -d        # start (first start downloads the models into the volume)
+#   docker compose pull && docker compose up -d   # update to a newer image
+services:
+  openflux:
+    image: ${OPENFLUX_IMAGE:?set OPENFLUX_IMAGE in .env, e.g. youruser/openflux:latest}
+    ports:
+      - "${OPENFLUX_PUBLISH:-8000}:8000"
+    env_file: .env
+    volumes:
+      - models:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    # Above OPENFLUX_SHUTDOWN_GRACE_SECONDS (30): live sessions get to finish on restarts.
+    stop_grace_period: 40s
+
+volumes:
+  models:

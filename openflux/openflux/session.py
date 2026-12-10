@@ -15,14 +15,15 @@ from openflux.scheduler import ClosedEvent, Scheduler
 
 class Session:
     def __init__(self, scheduler: Scheduler, loop: Optional[asyncio.AbstractEventLoop] = None,
-                 decoder: Optional[AudioDecoder] = None):
+                 decoder: Optional[AudioDecoder] = None, language: Optional[str] = None):
         self.scheduler = scheduler
         self.loop = loop or asyncio.get_running_loop()
         self.events: asyncio.Queue = asyncio.Queue()
         self.decoder = decoder or AudioDecoder("linear16", scheduler.sample_rate, scheduler.sample_rate)
         self.closed = False
         self.recording: Optional[list] = None  # set to [] to keep the decoded audio (debugging)
-        self.id = scheduler.open(self._emit)  # raises SchedulerFull
+        opts = {"language": language} if language is not None else {}
+        self.id = scheduler.open(self._emit, **opts)  # raises SchedulerFull
 
     def _emit(self, event: object) -> None:
         """Called from the scheduler thread."""

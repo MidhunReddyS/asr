@@ -80,8 +80,9 @@ class Engine:
     def cuda_graphs(self) -> bool:
         return bool(getattr(self.stt, "cuda_graphs", False))
 
-    def new_stream(self) -> "Stream":
-        return Stream(self)
+    def new_stream(self, language: Optional[str] = None) -> "Stream":
+        """language: one of stt.info.languages (multilingual models only), None = default."""
+        return Stream(self, language)
 
     def warm_up(self, up_to: int) -> None:
         """One-time setup for batches of up to `up_to` streams; call before serving."""
@@ -139,9 +140,9 @@ class Engine:
 
 
 class Stream:
-    def __init__(self, engine: Engine):
+    def __init__(self, engine: Engine, language: Optional[str] = None):
         self.e = engine
-        self.stt = engine.stt.new_state()
+        self.stt = engine.stt.new_state(language=language) if language is not None else engine.stt.new_state()
         self.vad = engine.vad.new_state() if engine.vad is not None else None
         self.start_vad = engine.start_vad.new_state() if engine.start_vad is not None else self.vad
         self.audio = np.zeros(0, dtype=np.float32)  # the last _RING_SECONDS of audio

@@ -33,6 +33,22 @@ OPENFLUX_STT_BACKEND=nemo                                   # adapter: openflux/
 OPENFLUX_ASR_MODEL=nvidia/parakeet_realtime_eou_120m-v1     # any NeMo cache-aware streaming RNNT model
 ```
 
+### Multilingual
+
+`nvidia/nemotron-3.5-asr-streaming-0.6b` (same family, 40 language-locales, punctuation, automatic
+language detection) needs NeMo 3.0 (in the image) and its own lookahead setting:
+
+```bash
+OPENFLUX_ASR_MODEL=nvidia/nemotron-3.5-asr-streaming-0.6b
+OPENFLUX_ASR_ATT_CONTEXT=56,1          # 160 ms steps; the model's options are listed in /ready
+OPENFLUX_DEFAULT_LANGUAGE=             # empty/auto = detect; or pin one, e.g. hi-IN
+```
+
+Clients choose per connection with Flux's `language_hint` (`?language_hint=hi-IN`, or just `hi`; several
+hints = auto-detect). `/ready` lists the codes under `stt.languages`, and each `TurnInfo` carries
+`language` (pinned or detected). Check it on your GPU, streaming against NeMo's offline output:
+`python tools/check_multilingual.py hindi.wav:hi-IN english.wav:en-US`.
+
 Another model family = one new adapter: a class in `openflux/stt/<name>/adapter.py` implementing
 `openflux.stt.base.StreamingSTT` (batched `ingest` / `step` returning text pieces with times, and
 `eou=True` if the model has its own end-of-utterance signal), registered in `BACKENDS`. Turn detection,

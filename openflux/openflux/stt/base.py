@@ -16,12 +16,16 @@ Rules for an adapter:
     punctuation without knowing the tokenizer.
   * A model with its own end-of-utterance signal reports it in `SttUpdate.eou`; its text
     pieces never contain the marker token.
+  * A multilingual model lists the language codes it can be told to use in `SttInfo.languages`
+    and takes one per stream: `new_state(language=...)` (None = the model's default, often
+    automatic detection). It reports a language it recognised in `SttUpdate.language`.
+    Single-language adapters leave `languages` empty and are never passed a language.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from typing import Any, Protocol, Sequence, Union
+from typing import Any, Optional, Protocol, Sequence, Union
 
 import numpy as np
 
@@ -42,6 +46,7 @@ class SttUpdate:
     pieces: list[Piece] = field(default_factory=list)  # new text in this step, in order
     eou: bool = False  # the model's own end-of-utterance signal fired in this step
     final: bool = False  # from finalize(): all text for the audio so far; the model started afresh
+    language: Optional[str] = None  # language the model recognised in this step (multilingual models)
 
 
 @dataclass
@@ -52,6 +57,8 @@ class SttInfo:
     step_seconds: float  # audio per steady-state step (a stream needs one step per this much audio)
     has_eou: bool = False  # reports its own end-of-utterance signal
     punctuation: bool = False
+    languages: list[str] = field(default_factory=list)  # codes for new_state(language=...); [] = one language
+    default_language: Optional[str] = None  # used when a stream asks for none
     details: dict = field(default_factory=dict)  # adapter-specific, shown in /ready
 
     def as_dict(self) -> dict:
@@ -64,8 +71,9 @@ Result = Union[SttUpdate, Exception]
 class StreamingSTT(Protocol):
     info: SttInfo
 
-    def new_state(self) -> Any:
-        """Fresh per-stream state."""
+    def new_state(self, language: Optional[str] = None) -> Any:
+        """Fresh per-stream state. `language` (multilingual adapters only): one of
+        `info.languages`, or None for `info.default_language`."""
 
     def ingest(self, states: Sequence[Any], pcms: Sequence[np.ndarray]) -> None:
         """Add float32 mono audio at `info.sample_rate` to each stream (feature extraction only;
@@ -114,3 +122,23 @@ def join_pieces(pieces: Sequence[Piece]) -> list[list[Piece]]:
 def pieces_text(pieces: Sequence[Piece]) -> str:
     """Plain text of a piece sequence: words separated by spaces, punctuation attached."""
     return " ".join("".join(p.text for p in w) for w in join_pieces(pieces)).strip()
+
+
+def resolve_language(code: Optional[str], languages: Sequence[str], default: Optional[str]) -> Optional[str]:
+    """Map a requested language to one of `languages`: exact or case-insensitive match, or a
+    bare language ("hi", "en") to the first locale of it ("hi-IN", "en-US"). None -> `default`.
+    Raises ValueError for a language the model doesn't have."""
+    if not languages:
+        return None
+    if code is None or not str(code).strip():
+        return default
+    code = str(code).strip()
+    lower = {lang.lower(): lang for lang in languages}
+    if code.lower() in lower:
+        return lower[code.lower()]
+    base = code.lower().replace("_", "-").split("-")[0]
+    for lang in languages:  # dictionary order: the model's own first locale of that language
+        if lang.lower().split("-")[0] == base:
+            return lang
+    shown = ", ".join(list(languages)[:12]) + (", ..." if len(languages) > 12 else "")
+    raise ValueError(f"language {code!r} is not supported by this model (available: {shown})")

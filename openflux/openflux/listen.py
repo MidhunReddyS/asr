@@ -33,6 +33,7 @@ from openflux.protocol import (Configure, ConfigureFailure, ConfigureSuccess, Co
                                TurnInfo, Warning, Word, merge_thresholds)
 from openflux.scheduler import ClosedEvent, ErrorEvent, Scheduler, SchedulerFull, TickEvent, TurnSignalEvent
 from openflux.session import Session
+from openflux.stt.base import resolve_language
 from openflux.turn import ConfidenceConfig, TickIn, TurnEventOut, TurnManager, TurnParams
 
 log = logging.getLogger(__name__)
@@ -50,6 +51,12 @@ def confidence_config(s, finalize: bool = False, punctuation: bool = False) -> C
                             turn_signals=bool(s.smart_turn), finalize=finalize,
                             fallback_s=s.turn_fallback_seconds, start_speech_s=s.turn_start_ms / 1000,
                             punctuation=punctuation)
+
+
+def _languages(engine) -> tuple[list[str], Optional[str]]:
+    """Languages a client may pick (multilingual STT models) and the default; ([], None) otherwise."""
+    info = getattr(getattr(engine, "stt", None), "info", None)
+    return list(getattr(info, "languages", None) or []), getattr(info, "default_language", None)
 
 
 def _punctuates(engine) -> bool:
@@ -80,6 +87,7 @@ class ListenConnection:
         self.request_id = str(uuid.uuid4())
         self.seq = 0
         self.params: Optional[ListenParams] = None
+        self.language: Optional[str] = None  # reported in TurnInfo (multilingual models)
         self.tm: Optional[TurnManager] = None
         self.session: Optional[Session] = None
         self.query: dict = {}
@@ -129,7 +137,7 @@ class ListenConnection:
             if data["trigger"] is None:
                 data.pop("trigger")
             words = [Word(**vars(w)) for w in e.words]
-            await self.send(TurnInfo(**self._ids(), words=words, **data))
+            await self.send(TurnInfo(**self._ids(), words=words, language=self.language, **data))
 
     async def error(self, code: str, description: str, ws_code: int = 1011) -> None:
         await self.send(Error(sequence_id=self._ids()["sequence_id"], code=code, description=description))
@@ -208,9 +216,25 @@ class ListenConnection:
         if self.scheduler is None:
             return await self.error("NOT_READY", "models are still loading", 1013)
 
+        # Language (multilingual models): Flux's language_hint, one or more. One hint pins that
+        # language; several mean "one of these", which the model can only do by detecting
+        # automatically. Single-language models ignore hints (Warning below).
+        hints = [h for h in self.ws.query_params.getlist("language_hint") if h.strip()]
+        languages, default_lang = _languages(self.engine)
+        language = None
+        if languages:
+            want = hints[0] if len(hints) == 1 else ("auto" if len(hints) > 1 and "auto" in languages else
+                                                      (hints[0] if hints else None))
+            try:
+                language = resolve_language(want, languages, default_lang)
+            except ValueError as e:
+                return await self.error("BAD_REQUEST", f"language_hint: {e}", 1008)
+            self.language = None if language == "auto" else language
+
         decoder = AudioDecoder(self.params.encoding.value, self.params.sample_rate, self.scheduler.sample_rate)
         try:
-            self.session = Session(self.scheduler, decoder=decoder)
+            self.session = Session(self.scheduler, decoder=decoder,
+                                   language=language if languages and hints else None)
         except SchedulerFull as e:
             return await self.error("AT_CAPACITY", str(e), 1013)
         if s.record_dir:
@@ -220,6 +244,8 @@ class ListenConnection:
                                                 punctuation=_punctuates(self.engine)))
         await self.send(Connected(**self._ids()))
         for unsupported in ("keyterm", "language_hint", "redact", "numerals", "profanity_filter"):
+            if unsupported == "language_hint" and (languages or not hints):
+                continue
             if unsupported in query:
                 await self.send(Warning(**self._ids(), code="UNSUPPORTED_PARAMETER",
                                         description=f"'{unsupported}' is not supported and was ignored"))
@@ -314,6 +340,9 @@ class ListenConnection:
         while True:
             ev = await self.session.next_event()
             if isinstance(ev, TickEvent):
+                seen = getattr(ev.tick.stt, "language", None)
+                if seen and seen != "auto":
+                    self.language = seen
                 await self.send_turn_events(self.tm.on_tick(tick_to_input(ev.tick)))
             elif isinstance(ev, TurnSignalEvent):
                 sig = ev.signal

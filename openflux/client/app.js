@@ -31,7 +31,8 @@ function turnNode(m) {
   }
   liveTurn.querySelector(".text").textContent = m.transcript;
   liveTurn.querySelector(".meta").textContent =
-    `turn ${m.turn_index} · ${m.audio_window_start.toFixed(2)}–${m.audio_window_end.toFixed(2)} s`;
+    `turn ${m.turn_index} · ${m.audio_window_start.toFixed(2)}–${m.audio_window_end.toFixed(2)} s` +
+    (m.language ? ` · ${m.language}` : "");
   return liveTurn;
 }
 
@@ -59,6 +60,12 @@ function onMessage(m) {
 }
 
 async function start() {
+  if (!window.isSecureContext || !navigator.mediaDevices) {
+    // Browsers only expose the microphone on https:// pages or http://localhost.
+    setStatus("Microphone needs HTTPS or localhost: open this page over https://, or tunnel it " +
+              "(ssh -L 8000:localhost:8000 user@server, then http://localhost:8000)", "err");
+    return;
+  }
   $("start").disabled = true;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -78,6 +85,7 @@ async function start() {
   const q = new URLSearchParams({ encoding: "linear16", sample_rate: String(ctx.sampleRate),
                                   eot_threshold: $("eot").value });
   if ($("eager").value) q.set("eager_eot_threshold", $("eager").value);
+  if ($("lang").value.trim()) q.set("language_hint", $("lang").value.trim());
   const proto = location.protocol === "https:" ? "wss" : "ws";
   Metrics.reset(ctx.sampleRate);
   // Browsers can't set headers on a WebSocket: the key goes in the subprotocol, as with Deepgram.

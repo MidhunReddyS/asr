@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import importlib
 
-from openflux.stt.base import Piece, StreamingSTT, SttInfo, SttUpdate, join_pieces, pieces_text  # noqa: F401
+from openflux.stt.base import Piece, StreamingSTT, SttInfo, SttUpdate, join_pieces, pieces_text, resolve_language  # noqa: F401
 
 # name -> "module:Class". Imported lazily: an adapter's heavy dependencies (torch, NeMo, ...)
 # load only when that adapter is chosen.

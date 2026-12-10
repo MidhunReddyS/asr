@@ -23,6 +23,9 @@ class Settings:
     # A comma-separated list and/or a file with one phrase per line. Empty = off. BOOST_ALPHA is
     # the strength (0.5 fixed "Hydro" -> "Hyderabad", 1.0 also "slide" -> "flight"; higher risks
     # forcing a phrase where it wasn't said).
+    # Multilingual models (e.g. nvidia/nemotron-3.5-asr-streaming-0.6b): language used when a client
+    # sends no language_hint. "" = the model's own default ("auto" detection when it has it).
+    default_language: str = field(default_factory=lambda: _env("DEFAULT_LANGUAGE", ""))
     boost_phrases: str = field(default_factory=lambda: _env("BOOST_PHRASES", ""))
     boost_file: str = field(default_factory=lambda: _env("BOOST_FILE", ""))
     boost_alpha: float = field(default_factory=lambda: float(_env("BOOST_ALPHA", "1.0")))

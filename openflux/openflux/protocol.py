@@ -72,6 +72,9 @@ class TurnInfo(_ServerMessage):
     words: list[Word] = []
     end_of_turn_confidence: float
     trigger: Optional[str] = None  # EndOfTurn only: model | timeout | manual | end_of_stream
+    # Multilingual models only: the language in use (pinned by language_hint, or the last one the
+    # model recognised when detecting automatically). Not part of Flux; null otherwise.
+    language: Optional[str] = None
 
 
 class Error(BaseModel):

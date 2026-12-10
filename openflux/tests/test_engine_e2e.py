@@ -168,3 +168,61 @@ def test_finalize_stops_at_the_cut_and_keeps_the_next_sentence(engine):
         rest += [p for t in st.feed(audio[i: i + 320]) for p in t.stt.pieces]
     rest += [p for t in st.finish() for p in t.stt.pieces]
     assert pieces_text(rest).startswith("I would like to book a table")
+
+
+def test_multilingual_prompt_path_end_to_end(engine, monkeypatch):
+    """The multilingual code path (per-stream language prompt in the batched runner, CUDA graphs
+    included) on the real model, without a multilingual checkpoint: the English model gets a
+    prompt projection that passes the encoder output through unchanged for "en-US" and scrambles
+    it for "xx-XX". Two streams in ONE batch must each get their own language: en-US gives exactly
+    the plain model's text, xx-XX does not."""
+    import numpy as np
+    import torch
+
+    import openflux.stt.nemo.runner as runner_mod
+    from openflux.stt.nemo.adapter import NemoStreamingSTT
+
+    stt0 = engine.stt
+    m = stt0.model
+    d = int(m.cfg.encoder.d_model)
+    n_prompts = 4
+    langs = {"auto": 0, "en-US": 1, "xx-XX": 3}
+    kernel = torch.nn.Sequential(torch.nn.Linear(d + n_prompts, 2 * d), torch.nn.ReLU(), torch.nn.Linear(2 * d, d))
+    with torch.no_grad():  # relu(x) - relu(-x) = x; prompt 3 adds a large offset to every value
+        for lin in (kernel[0], kernel[2]):
+            lin.weight.zero_()
+            lin.bias.zero_()
+        eye = torch.eye(d)
+        kernel[0].weight[:d, :d] = eye
+        kernel[0].weight[d:, :d] = -eye
+        kernel[0].weight[:d, d + 3] = 3.0
+        kernel[2].weight[:, :d] = eye
+        kernel[2].weight[:, d:] = -eye
+    m.prompt_kernel = kernel.to(stt0.runner.device)
+    monkeypatch.setattr(m, "concat", True, raising=False)
+    monkeypatch.setattr(m, "num_prompts", n_prompts, raising=False)
+    monkeypatch.setattr(runner_mod, "prompt_dictionary", lambda model: dict(langs))
+    try:
+        stt = NemoStreamingSTT(m, stt0.model_info, stt0.device, cuda_graphs=stt0.cuda_graphs, name="fake-multi")
+        assert stt.info.languages == list(langs) and stt.info.default_language == "auto"
+        eng = build_engine(Settings(), stt=stt, smart_turn=False)
+
+        audio = _audio()
+        streams = [eng.new_stream(language="en-US"), eng.new_stream(language="xx")]
+        pieces = [[], []]
+        for i in range(0, len(audio), 2560):
+            eng.ingest_streams(streams, [audio[i: i + 2560]] * 2)
+            while all(s.ready() for s in streams):
+                for k, t in enumerate(eng.step_streams(streams)):
+                    pieces[k] += t.stt.pieces
+        for s in streams:
+            s.close_input()
+        for k, s in enumerate(streams):
+            for t in s.finish():
+                pieces[k] += t.stt.pieces
+        plain = pieces_text([p for t in _run(engine, 2560) for p in t.stt.pieces])
+        assert pieces_text(pieces[0]) == plain
+        assert pieces_text(pieces[1]) != plain
+        assert np.all([isinstance(p.text, str) for p in pieces[1]])
+    finally:
+        del m.prompt_kernel
