@@ -1,0 +1,25 @@
+services:
+  openvox:
+    build:
+      context: .
+      args:
+        ORT: ${ORT:-gpu}   # ORT=cpu docker compose up --build   for a host without a GPU
+    image: openvox:dev
+    ports:
+      - "8001:8001"
+    env_file: .env
+    volumes:
+      - models:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    # Above OPENVOX_SHUTDOWN_GRACE_SECONDS (30): live sessions get to finish on `docker compose stop/up`.
+    stop_grace_period: 40s
+
+volumes:
+  models:
