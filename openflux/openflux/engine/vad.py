@@ -58,6 +58,13 @@ class VadState:
             return 0.0
         return max(0.0, t - c[0])
 
+    def speech_at(self, t: float) -> float:
+        """Seconds of continuous speech at audio time t (0 while silent)."""
+        c = self._change_at(t)
+        if c is None or not c[1]:
+            return 0.0
+        return max(0.0, t - c[0])
+
     def pause_start_at(self, t: float) -> Optional[float]:
         """Start of the pause in progress at time t (after speech), or None."""
         c = self._change_at(t)
@@ -90,7 +97,8 @@ class SileroVAD:
         opts = ort.SessionOptions()
         opts.inter_op_num_threads = 1
         opts.intra_op_num_threads = threads
-        self.session = ort.InferenceSession(model_path or default_model_path(), opts,
+        self.path = model_path or default_model_path()
+        self.session = ort.InferenceSession(self.path, opts,
                                             providers=["CPUExecutionProvider"])
         self.threshold = threshold
         self.neg_threshold = max(threshold - 0.15, 0.01)

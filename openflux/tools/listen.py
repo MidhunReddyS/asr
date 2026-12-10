@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 from urllib.parse import urlencode
@@ -35,7 +36,8 @@ async def run(args) -> list[dict]:
     ends: list[dict] = []
     t0 = time.perf_counter()
 
-    async with websockets.connect(url, max_size=None) as ws:
+    headers = {"Authorization": f"Token {args.key}"} if args.key else {}
+    async with websockets.connect(url, max_size=None, additional_headers=headers) as ws:
         async def send():
             for i in range(0, len(audio), packet):
                 await ws.send(audio[i: i + packet].tobytes())
@@ -65,6 +67,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("wav")
     ap.add_argument("--url", default="ws://localhost:8000/v2/listen")
+    ap.add_argument("--key", default=os.getenv("OPENFLUX_API_KEY", ""),
+                    help="API key when the server has keys set (default: $OPENFLUX_API_KEY)")
     ap.add_argument("--realtime", action="store_true")
     ap.add_argument("--updates", action="store_true", help="also print Update events")
     ap.add_argument("--eot-threshold", type=float, default=0.7)

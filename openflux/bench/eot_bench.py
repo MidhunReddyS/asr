@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import time
 
 import numpy as np
@@ -26,6 +27,7 @@ import websockets
 
 SR = 16000
 PACKET = SR // 50
+HEADERS: dict = {}
 
 
 def speech_ends(audio: np.ndarray) -> np.ndarray:
@@ -48,7 +50,7 @@ async def run_file(url: str, path: str, eot: float, eager) -> list[dict]:
     if eager is not None:
         q += f"&eager_eot_threshold={eager}"
     out, sent = [], 0
-    async with websockets.connect(q, max_size=None, open_timeout=20) as ws:
+    async with websockets.connect(q, max_size=None, open_timeout=20, additional_headers=HEADERS) as ws:
         t0 = time.perf_counter()
 
         async def send():
@@ -84,10 +86,14 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("wav", nargs="+")
     ap.add_argument("--url", default="ws://localhost:8000")
+    ap.add_argument("--key", default=os.getenv("OPENFLUX_API_KEY", ""),
+                    help="API key when the server has keys set (default: $OPENFLUX_API_KEY)")
     ap.add_argument("--eot", type=float, default=0.7)
     ap.add_argument("--eager", type=float, default=None)
     ap.add_argument("--json")
     args = ap.parse_args()
+    if args.key:
+        HEADERS["Authorization"] = f"Token {args.key}"
     turns = asyncio.run(main_async(args))
     for t in turns:
         print(f"{t['file'][-22:]:>22} {t['at']:6.2f}s {str(t['lag_ms']):>5} ms  {t['trigger']:13s} {t['transcript']!r}")

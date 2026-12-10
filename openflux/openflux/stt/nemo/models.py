@@ -28,10 +28,42 @@ def resolve_device(requested: str) -> str:
     return requested
 
 
-def load_model(name: str, device: str, att_context_size: Optional[list[int]] = None):
-    """Load a NeMo ASR model (HF name or local .nemo), in eval mode, greedy decoding."""
+def _has_c_compiler() -> bool:
+    import os
+    import shutil
+
+    return bool(os.environ.get("CC") and shutil.which(os.environ["CC"])) or any(
+        shutil.which(c) for c in ("cc", "gcc", "clang"))
+
+
+def boost_phrases_from(phrases: str, path: str) -> list[str]:
+    """Phrases from a comma-separated list and/or a file (one per line, # comments), deduplicated."""
+    out = [p.strip() for p in phrases.split(",")]
+    if path:
+        with open(path, encoding="utf-8") as f:
+            out += [line.split("#", 1)[0].strip() for line in f]
+    seen, res = set(), []
+    for p in out:
+        if p and p.lower() not in seen:
+            seen.add(p.lower())
+            res.append(p)
+    return res
+
+
+def load_model(name: str, device: str, att_context_size: Optional[list[int]] = None,
+               boost_phrases: Optional[list[str]] = None, boost_alpha: float = 0.5,
+               boost_score: float = 1.0):
+    """Load a NeMo ASR model (HF name or local .nemo), in eval mode, greedy decoding.
+
+    `boost_phrases`: words/phrases the decoder should favour (NeMo GPU phrase boosting: a token
+    tree added to the RNNT logits inside the label-looping decoder, per stream; `boost_alpha`
+    weights it, `boost_score` is the bonus per matching token)."""
     import nemo.collections.asr as nemo_asr
     from omegaconf import open_dict
+
+    from openflux.logs import adopt_logger
+
+    adopt_logger("nemo_logger")  # its INFO lines are multi-line config dumps; keep warnings, as JSON
 
     map_location = torch.device(device)
     if name.endswith(".nemo"):
@@ -54,6 +86,19 @@ def load_model(name: str, device: str, att_context_size: Optional[list[int]] = N
         decoding_cfg.fused_batch_size = -1
         if "greedy" in decoding_cfg:
             decoding_cfg.greedy.max_symbols = 10
+            if boost_phrases:
+                # The Triton kernel runs inside NeMo's CUDA-graph decoder; Triton needs a C compiler
+                # to build its launcher. Without one: the PyTorch kernel, which can't be captured,
+                # so the decoder runs without CUDA graphs (slower).
+                triton = _has_c_compiler()
+                if not triton:
+                    log.warning("phrase boosting without a C compiler: decoder runs without CUDA graphs")
+                    decoding_cfg.greedy.use_cuda_graph_decoder = False
+                decoding_cfg.greedy.boosting_tree = {
+                    "key_phrases_list": list(boost_phrases), "context_score": float(boost_score),
+                    "depth_scaling": 1.0, "use_triton": triton}
+                decoding_cfg.greedy.boosting_tree_alpha = float(boost_alpha)
+                log.info("phrase boosting: %d phrases, alpha %.2f", len(boost_phrases), boost_alpha)
     model.change_decoding_strategy(decoding_cfg)
 
     model.eval()
@@ -170,11 +215,11 @@ def warmup(model, steps: int = 3) -> float:
     return sum(times[1:] or times) / len(times[1:] or times)
 
 
-def load(name: str, device: str, att_context_size: Optional[list[int]] = None):
+def load(name: str, device: str, att_context_size: Optional[list[int]] = None, **boost):
     """Load, inspect and warm up one model. Returns (model, ModelInfo, device actually used)."""
     device = resolve_device(device)
     t0 = time.perf_counter()
-    model = load_model(name, device, att_context_size=att_context_size)
+    model = load_model(name, device, att_context_size=att_context_size, **boost)
     info = inspect_model(name, model)
     step_ms = warmup(model)
     log.info("model %s loaded in %.1fs on %s; warm step %.1f ms", name, time.perf_counter() - t0, device, step_ms)

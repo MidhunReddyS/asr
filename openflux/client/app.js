@@ -80,7 +80,10 @@ async function start() {
   if ($("eager").value) q.set("eager_eot_threshold", $("eager").value);
   const proto = location.protocol === "https:" ? "wss" : "ws";
   Metrics.reset(ctx.sampleRate);
-  ws = new WebSocket(`${proto}://${location.host}/v2/listen?${q}`);
+  // Browsers can't set headers on a WebSocket: the key goes in the subprotocol, as with Deepgram.
+  const key = $("apikey").value.trim();
+  ws = key ? new WebSocket(`${proto}://${location.host}/v2/listen?${q}`, ["token", key])
+           : new WebSocket(`${proto}://${location.host}/v2/listen?${q}`);
   ws.binaryType = "arraybuffer";
   setStatus("Connecting…");
   ws.onmessage = (e) => onMessage(JSON.parse(e.data));

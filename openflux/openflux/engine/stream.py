@@ -34,6 +34,7 @@ _RING_SECONDS = 10.0  # audio kept per stream for Smart Turn (it uses at most th
 class Tick:
     stt: SttUpdate
     vad_silence_s: float  # seconds of silence at the end of this step (0 while speaking)
+    vad_speech_s: float = 0.0  # seconds of continuous speech at the end of this step (0 while silent)
 
 
 @dataclass
@@ -60,9 +61,13 @@ class TurnSignalConfig:
 
 class Engine:
     def __init__(self, stt: StreamingSTT, vad=None, smart_turn=None,
-                 turn_cfg: TurnSignalConfig = TurnSignalConfig()):
+                 turn_cfg: TurnSignalConfig = TurnSignalConfig(), start_vad=None):
         self.stt = stt
-        self.vad = vad
+        self.vad = vad  # pauses: when speech stops (Smart Turn, end of turn)
+        # Optional second VAD that only decides when speech starts (Tick.vad_speech_s, the early
+        # StartOfTurn). Silero 5 ignores clicks and short noises that Silero 6 calls speech, but
+        # holds "speech" longer at the end of a sentence; so each does the part it is better at.
+        self.start_vad = start_vad if vad is not None else None
         self.smart_turn = smart_turn
         self.turn_cfg = turn_cfg
         self.sample_rate = stt.info.sample_rate
@@ -85,6 +90,7 @@ class Engine:
     def describe(self) -> dict:
         return {"stt": {**self.stt.info.as_dict(), "details": self.stt.describe()},
                 "vad": "silero" if self.vad is not None else None,
+                "start_vad": getattr(self.start_vad, "path", None),
                 "smart_turn": getattr(self.smart_turn, "path", None),
                 "turn_stop_s": self.turn_cfg.stop_s}
 
@@ -94,6 +100,8 @@ class Engine:
         self.stt.ingest([s.stt for s in streams], pcms)
         if self.vad is not None:
             self.vad.process([s.vad for s in streams], pcms)
+        if self.start_vad is not None:
+            self.start_vad.process([s.start_vad for s in streams], pcms)
         for s, p in zip(streams, pcms):
             s._keep_audio(p)
             s._maybe_run_smart_turn()  # as soon as a pause is long enough (every packet)
@@ -107,8 +115,7 @@ class Engine:
             if isinstance(up, Exception):
                 ticks.append(up)
                 continue
-            silence = s.vad.silence_at(up.end) if s.vad is not None else 0.0
-            ticks.append(Tick(stt=up, vad_silence_s=silence))
+            ticks.append(s._tick(up))
             s._maybe_run_smart_turn()
         return ticks
 
@@ -121,9 +128,7 @@ class Engine:
         """Flush each stream's text for its audio up to `until` (the turn is ending); see
         StreamingSTT.finalize."""
         ups = self.stt.finalize([s.stt for s in streams], until)
-        return [up if isinstance(up, Exception) else
-                Tick(stt=up, vad_silence_s=s.vad.silence_at(up.end) if s.vad is not None else 0.0)
-                for s, up in zip(streams, ups)]
+        return [up if isinstance(up, Exception) else s._tick(up) for s, up in zip(streams, ups)]
 
     def take_turn_signal(self, stream: "Stream") -> Optional[TurnSignal]:
         return stream._take_turn_signal()
@@ -138,6 +143,7 @@ class Stream:
         self.e = engine
         self.stt = engine.stt.new_state()
         self.vad = engine.vad.new_state() if engine.vad is not None else None
+        self.start_vad = engine.start_vad.new_state() if engine.start_vad is not None else self.vad
         self.audio = np.zeros(0, dtype=np.float32)  # the last _RING_SECONDS of audio
         self.audio_start = 0  # absolute sample index of audio[0]
         self.input_closed = False
@@ -187,6 +193,11 @@ class Stream:
         while self.ready():
             ticks.append(self.step())
         return ticks
+
+    def _tick(self, up: SttUpdate) -> Tick:
+        v, sv = self.vad, self.start_vad
+        return Tick(stt=up, vad_silence_s=v.silence_at(up.end) if v is not None else 0.0,
+                    vad_speech_s=sv.speech_at(up.end) if sv is not None else 0.0)
 
     # ---- Smart Turn ------------------------------------------------------------------------------
     def _keep_audio(self, pcm: np.ndarray) -> None:

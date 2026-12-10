@@ -19,7 +19,7 @@ import numpy as np
 
 from openflux.stt.base import Piece, Result, SttInfo, SttUpdate
 from openflux.stt.nemo.features import StreamingFeaturizer
-from openflux.stt.nemo.models import load
+from openflux.stt.nemo.models import boost_phrases_from, load
 from openflux.stt.nemo.runner import ModelRunner, ModelStreamState
 
 _PUNCT = set(".,?!:;")
@@ -57,9 +57,13 @@ class NemoStreamingSTT:
     # ---- construction -----------------------------------------------------------------------
     @classmethod
     def from_settings(cls, s) -> "NemoStreamingSTT":
-        model, info, device = load(s.asr_model, s.device, list(s.asr_att_context))
-        return cls(model, info, device, precision=s.precision, cuda_graphs=s.cuda_graphs,
-                   max_batch=s.max_batch, name=s.asr_model)
+        phrases = boost_phrases_from(s.boost_phrases, s.boost_file)
+        boost = dict(boost_phrases=phrases, boost_alpha=s.boost_alpha) if phrases else {}
+        model, info, device = load(s.asr_model, s.device, list(s.asr_att_context), **boost)
+        stt = cls(model, info, device, precision=s.precision, cuda_graphs=s.cuda_graphs,
+                  max_batch=s.max_batch, name=s.asr_model)
+        stt.boost = {"phrases": len(phrases), "alpha": s.boost_alpha} if phrases else None
+        return stt
 
     # ---- StreamingSTT --------------------------------------------------------------------------
     def new_state(self) -> NemoState:
@@ -183,7 +187,8 @@ class NemoStreamingSTT:
         self.runner.warm_up(max_batch)
 
     def describe(self) -> dict:
-        return {**self.model_info.as_dict(), "cuda_graphs": self.cuda_graphs}
+        return {**self.model_info.as_dict(), "cuda_graphs": self.cuda_graphs,
+                "phrase_boosting": getattr(self, "boost", None)}
 
     @property
     def cuda_graphs(self) -> bool:

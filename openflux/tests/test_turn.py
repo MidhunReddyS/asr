@@ -303,3 +303,105 @@ def test_finalize_is_cut_at_the_judged_part_of_the_pause():
     f.smart_turn(0.97)
     assert f.tm.take_finalize_request()
     assert abs(f.tm.finalize_until - f.t) < 1e-6  # all the silence heard so far, nothing later
+
+
+# ---- VAD-started turns (barge-in before the first word) -------------------------------------
+VCONF = ConfidenceConfig(**{**vars(CONF), "start_speech_s": 0.2, "finalize": True})
+
+
+class VadFeed:
+    """160 ms steps with explicit VAD state: speech (s of continuous speech) or silence."""
+
+    def __init__(self, conf=VCONF, **params):
+        self.tm = TurnManager(TurnParams(**params), conf)
+        self.t, self.speech, self.silence = 0.0, 0.0, 0.0
+
+    def tick(self, *toks, speaking: bool, final: bool = False):
+        if speaking:
+            self.speech, self.silence = self.speech + 0.16, 0.0
+        else:
+            self.speech, self.silence = 0.0, self.silence + 0.16
+        ps = [piece(x, self.t) for x in toks]
+        end = self.t if final else self.t + 0.16
+        ev = self.tm.on_tick(TickIn(self.t, end, ps, vad_silence_s=self.silence, vad_speech_s=self.speech, final=final))
+        self.t = end
+        return [(e.event, e.transcript, e.trigger) for e in ev]
+
+
+def test_vad_starts_the_turn_before_the_first_word():
+    f = VadFeed()
+    assert f.tick(speaking=True) == []  # 0.16 s of speech: not yet
+    assert f.tick(speaking=True) == [("StartOfTurn", "", None)]  # 0.32 s: start, no words yet
+    assert f.tm.turn_index == 0 and f.tm.state.value == "in_turn"
+    assert f.tick(speaking=True) == []  # no Update without words
+    assert f.tick("▁hello", speaking=True) == [("Update", "Hello", None)]
+    assert f.tick(speaking=False) == []
+    f.tick(speaking=False)
+    # the normal path from here on: Smart Turn ends it
+    ev = f.tm.on_turn_signal(0.95, f.t - f.silence, f.t)
+    assert [(e.event, e.transcript) for e in ev] in ([], [("EndOfTurn", "Hello")])
+
+
+def test_vad_turn_without_words_ends_empty_after_a_flush():
+    f = VadFeed()
+    f.tick(speaking=True)
+    assert f.tick(speaking=True)[0][0] == "StartOfTurn"
+    assert f.tick(speaking=False) == []  # 0.16 s pause: below stop_s
+    assert f.tick(speaking=False) == []  # 0.32 s: pause -> ask for a flush, wait for it
+    assert f.tm.take_finalize_request() and f.tm.finalize_until is not None
+    assert f.tick(speaking=False, final=True) == [("EndOfTurn", "", "no_words")]  # flush: nothing
+    assert f.tm.turn_index == 1 and f.tm.state.value == "idle"
+
+
+def test_vad_turn_flush_that_finds_a_word_keeps_the_turn():
+    f = VadFeed()
+    f.tick(speaking=True)
+    f.tick(speaking=True)
+    f.tick(speaking=False)
+    f.tick(speaking=False)
+    assert f.tm.take_finalize_request()
+    ev = f.tick("▁yes", speaking=False, final=True)  # the flush brings the word out
+    assert all(e[0] != "EndOfTurn" for e in ev)  # a normal turn now: waits for Smart Turn / silence
+    assert f.tm.state.value == "in_turn" and f.tm.t_last_word is not None
+    ev = f.tm.on_turn_signal(0.95, f.t - f.silence, f.t)
+    assert [(e.event, e.transcript, e.trigger) for e in ev][-1] == ("EndOfTurn", "Yes", "model")
+
+
+def test_vad_turn_of_endless_noise_times_out():
+    f = VadFeed(eot_timeout_ms=1000)
+    names = [e for _ in range(12) for e in f.tick(speaking=True)]
+    assert names[0][0] == "StartOfTurn" and ("EndOfTurn", "", "no_words") in names
+
+
+def test_start_on_first_word_when_disabled():
+    f = VadFeed(conf=ConfidenceConfig(**{**vars(CONF), "start_speech_s": 0.0}))
+    assert f.tick(speaking=True) == [] and f.tick(speaking=True) == []
+    assert f.tick("▁hi", speaking=True) == [("StartOfTurn", "Hi", None)]
+
+
+# ---- punctuation as a "finished sentence" signal ---------------------------------------------
+def _flushed_turn(*toks, punctuation=True):
+    conf = ConfidenceConfig(**{**vars(CONF), "finalize": True, "punctuation": punctuation})
+    f = VadFeed(conf=conf)
+    f.tick(toks[0], speaking=True)
+    f.tick(speaking=False)
+    f.tick(speaking=False)  # pause: Smart Turn says "complete"
+    ev = f.tm.on_turn_signal(0.95, f.t - f.silence, f.t)
+    assert ev == [] and f.tm.take_finalize_request()  # the flush is asked for on Smart Turn alone
+    return f, f.tick(*toks[1:], speaking=False, final=True)
+
+
+def test_flushed_text_without_final_punctuation_waits():
+    f, ev = _flushed_turn("▁my", "▁name", "▁is")
+    assert all(e[0] != "EndOfTurn" for e in ev)  # "My name is" reads unfinished: P halved
+    assert f.tm.confidence() < 0.7
+
+
+def test_flushed_text_with_final_punctuation_ends():
+    f, ev = _flushed_turn("▁sure", "▁go", "▁ahead", ".")
+    assert ev[-1][:2] == ("EndOfTurn", "Sure go ahead.")
+
+
+def test_no_punctuation_rule_for_stt_without_punctuation():
+    f, ev = _flushed_turn("▁sure", "▁go", "▁ahead", punctuation=False)
+    assert ev[-1][:2] == ("EndOfTurn", "Sure go ahead")

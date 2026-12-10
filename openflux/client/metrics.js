@@ -91,7 +91,9 @@ const Metrics = (() => {
 
   async function poll() {
     try {
-      const r = await fetch("/stats", { cache: "no-store" });
+      const key = (document.getElementById("apikey") || {}).value;
+      const r = await fetch("/stats", { cache: "no-store",
+                                        headers: key ? { Authorization: `Token ${key.trim()}` } : {} });
       const b = await r.json();
       if (!b.ready) { $("m-server-note").textContent = b.error ? `Not ready: ${b.error}` : "Models are loading…"; return; }
       const s = b.streams, g = b.gpu;

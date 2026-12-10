@@ -44,6 +44,7 @@ import websockets
 
 DATA = os.path.join(os.path.dirname(__file__), "..", "tests", "data")
 SR = 16000
+HEADERS: dict = {}  # Authorization, when --key is given
 PACKET = SR // 50  # 20 ms
 
 
@@ -94,7 +95,7 @@ async def client(url: str, audio: np.ndarray, start_delay: float, eot_threshold:
     speech = speech_frames(audio)
     q = f"{url}/v2/listen?encoding=linear16&sample_rate={SR}&eot_threshold={eot_threshold}"
     try:
-        async with websockets.connect(q, max_size=None, open_timeout=20) as ws:
+        async with websockets.connect(q, max_size=None, open_timeout=20, additional_headers=HEADERS) as ws:
             t0 = time.perf_counter()
 
             async def send():
@@ -138,7 +139,8 @@ async def client(url: str, audio: np.ndarray, start_delay: float, eot_threshold:
 async def poll_stats(http: str, out: list, stop: asyncio.Event) -> None:
     while not stop.is_set():
         try:
-            body = await asyncio.to_thread(lambda: json.load(urllib.request.urlopen(f"{http}/stats", timeout=2)))
+            req = urllib.request.Request(f"{http}/stats", headers=HEADERS)
+            body = await asyncio.to_thread(lambda: json.load(urllib.request.urlopen(req, timeout=2)))
             if body.get("ready"):
                 out.append(body)
         except Exception:  # noqa: BLE001
@@ -183,6 +185,8 @@ async def run_level(url: str, n: int, duration: float, eot: float) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="ws://localhost:8000", help="server base URL (ws:// or wss://)")
+    ap.add_argument("--key", default=os.getenv("OPENFLUX_API_KEY", ""),
+                    help="API key when the server has keys set (default: $OPENFLUX_API_KEY)")
     ap.add_argument("--clients", default="1,8,16", help="comma-separated client counts, run in ascending order")
     ap.add_argument("--duration", type=float, default=30, help="seconds of audio per client")
     ap.add_argument("--eot-threshold", type=float, default=0.7)
@@ -200,6 +204,8 @@ def main() -> None:
     for i, n in enumerate(levels):
         if i:
             time.sleep(args.pause)
+        if args.key:
+            HEADERS["Authorization"] = f"Token {args.key}"
         r = asyncio.run(run_level(args.url, n, args.duration, args.eot_threshold))
         rows.append({k: v for k, v in r.items() if k not in ("proc", "word", "eot")} | {
             "proc_p50": pct(r["proc"], 50), "proc_p95": pct(r["proc"], 95),

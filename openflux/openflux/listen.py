@@ -1,7 +1,11 @@
 """/v2/listen: Flux-style turn-aware streaming over a WebSocket.
 
 Client -> server: binary audio frames (encoding/sample_rate from the query string), and
-JSON text frames {"type": "CloseStream" | "ForceEndTurn" | "Configure"}.
+JSON text frames {"type": "CloseStream" | "ForceEndTurn" | "Configure" | "KeepAlive"}.
+
+Phase 6: API key check (openflux/auth.py) before the handshake is accepted, per-key stream
+limits, an idle timeout (no audio or KeepAlive), drain on shutdown (openflux/serve.py), and one
+summary log line per session.
 Server -> client: Connected, then TurnInfo events; Error / Warning / Configure{Success,Failure}.
 
 The TurnManager runs here on the event loop (cheap, pure Python); the Scheduler thread
@@ -22,6 +26,9 @@ from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ValidationError
 
 from openflux.audio import AudioDecoder
+from openflux.auth import ApiKey, presented_key
+from openflux.gate import Gate
+from openflux.logs import request_id_var
 from openflux.protocol import (Configure, ConfigureFailure, ConfigureSuccess, Connected, Error, ListenParams,
                                TurnInfo, Warning, Word, merge_thresholds)
 from openflux.scheduler import ClosedEvent, ErrorEvent, Scheduler, SchedulerFull, TickEvent, TurnSignalEvent
@@ -34,13 +41,20 @@ log = logging.getLogger(__name__)
 def tick_to_input(tick) -> TickIn:
     u = tick.stt
     return TickIn(start=u.start, end=u.end, pieces=list(u.pieces), eou=bool(u.eou),
-                  vad_silence_s=float(tick.vad_silence_s), final=bool(getattr(u, "final", False)))
+                  vad_silence_s=float(tick.vad_silence_s), vad_speech_s=float(getattr(tick, "vad_speech_s", 0.0)),
+                  final=bool(getattr(u, "final", False)))
 
 
-def confidence_config(s, finalize: bool = False) -> ConfidenceConfig:
+def confidence_config(s, finalize: bool = False, punctuation: bool = False) -> ConfidenceConfig:
     return ConfidenceConfig(model_eou_confidence=s.model_eou_confidence, stop_s=s.turn_stop_ms / 1000,
                             turn_signals=bool(s.smart_turn), finalize=finalize,
-                            fallback_s=s.turn_fallback_seconds)
+                            fallback_s=s.turn_fallback_seconds, start_speech_s=s.turn_start_ms / 1000,
+                            punctuation=punctuation)
+
+
+def _punctuates(engine) -> bool:
+    info = getattr(getattr(engine, "stt", None), "info", None)
+    return bool(getattr(info, "punctuation", False))
 
 
 def _turn_params(p) -> TurnParams:
@@ -48,9 +62,18 @@ def _turn_params(p) -> TurnParams:
                       eot_timeout_ms=p.eot_timeout_ms)
 
 
+class _Closed(Exception):
+    """We closed the connection ourselves (idle timeout, shutdown)."""
+
+
 class ListenConnection:
-    def __init__(self, ws: WebSocket, scheduler: Scheduler, engine, settings):
+    def __init__(self, ws: WebSocket, scheduler: Scheduler, engine, settings, gate: Optional[Gate] = None):
         self.ws = ws
+        self.gate = gate or Gate()
+        self.key: Optional[ApiKey] = None
+        self.t_open = time.monotonic()
+        self.audio_bytes = 0
+        self.end_reason = "closed"
         self.scheduler = scheduler
         self.engine = engine
         self.settings = settings
@@ -112,9 +135,68 @@ class ListenConnection:
         await self.send(Error(sequence_id=self._ids()["sequence_id"], code=code, description=description))
         await self.ws.close(ws_code)
 
+    # ---- shutdown (Gate, on the event loop) -----------------------------------------------------
+    async def notify_shutdown(self, grace_s: float) -> None:
+        try:
+            await self.send(Warning(**self._ids(), code="SERVER_SHUTTING_DOWN",
+                                    description=f"the server is restarting; this session can continue for up "
+                                                f"to {grace_s:.0f} s, then reconnect"))
+        except Exception:  # noqa: BLE001 - client already gone
+            pass
+
+    async def close_for_shutdown(self) -> None:
+        self.end_reason = "shutdown"
+        try:
+            await self.error("SHUTTING_DOWN", "the server is restarting; reconnect", 1012)
+        except Exception:  # noqa: BLE001
+            pass
+        if self.session is not None:
+            self.session.cancel()
+
+    async def _authorize(self) -> bool:
+        """Check the API key before the handshake; accept the WebSocket if allowed."""
+        subprotocols = list(self.ws.scope.get("subprotocols") or [])
+        key, subprotocol = presented_key(self.ws.headers, subprotocols)
+        if subprotocol is None and subprotocols[:1] == ["token"]:
+            subprotocol = "token"  # browsers require the server to pick one of the offered protocols
+        if self.gate.keys.enabled:
+            self.key = self.gate.keys.lookup(key)
+            if self.key is None:
+                log.warning("rejected /v2/listen: %s API key", "invalid" if key else "missing",
+                            extra={"fields": {"client": _client(self.ws)}})
+                await self.ws.close(code=1008)  # before accept: the client gets HTTP 403
+                return False
+        await self.ws.accept(subprotocol=subprotocol)
+        return True
+
     # ---- connection ----------------------------------------------------------------------------
     async def run(self) -> None:
-        await self.ws.accept()
+        request_id_var.set(self.request_id)  # every log line of this session carries it
+        if not await self._authorize():
+            return
+        if self.gate.draining:
+            return await self.error("SHUTTING_DOWN", "the server is restarting; try again shortly", 1013)
+        if self.key is not None and not self.gate.keys.acquire(self.key):
+            return await self.error("TOO_MANY_STREAMS", f"this API key is at its limit of "
+                                                        f"{self.key.max_streams} concurrent streams", 1013)
+        self.gate.connections.add(self)
+        try:
+            await self._run()
+        finally:
+            self.gate.connections.discard(self)
+            if self.key is not None:
+                self.gate.keys.release(self.key)
+            self._log_summary()
+
+    def _log_summary(self) -> None:
+        p = self.params
+        bps = (1 if p is not None and p.encoding.value == "mulaw" else 2) * (p.sample_rate if p is not None else 16000)
+        log.info("session ended", extra={"fields": {
+            "key": self.key.name if self.key else None, "reason": self.end_reason,
+            "duration_s": round(time.monotonic() - self.t_open, 1), "audio_s": round(self.audio_bytes / bps, 1),
+            "turns": self.tm.turn_index if self.tm is not None else 0}})
+
+    async def _run(self) -> None:
         s = self.settings
         query = self.query = dict(self.ws.query_params)  # repeated keys (e.g. keyterm): last one wins; unsupported anyway
         try:
@@ -134,7 +216,8 @@ class ListenConnection:
         if s.record_dir:
             self.session.recording = []
         self.tm = TurnManager(_turn_params(self.params),
-                              confidence_config(s, finalize=bool(getattr(self.engine, "can_finalize", False))))
+                              confidence_config(s, finalize=bool(getattr(self.engine, "can_finalize", False)),
+                                                punctuation=_punctuates(self.engine)))
         await self.send(Connected(**self._ids()))
         for unsupported in ("keyterm", "language_hint", "redact", "numerals", "profanity_filter"):
             if unsupported in query:
@@ -154,8 +237,11 @@ class ListenConnection:
                 drain.result()  # raises WebSocketDisconnect -> cancel below
             pump.result()
         except Exception as e:  # noqa: BLE001 - client gone (disconnect / failed send): free the stream
-            if not isinstance(e, WebSocketDisconnect):
-                log.info("listen %s ended: %s: %s", self.request_id, type(e).__name__, e)
+            if isinstance(e, WebSocketDisconnect):
+                self.end_reason = "client_left" if self.end_reason == "closed" else self.end_reason
+            elif not isinstance(e, _Closed):
+                self.end_reason = f"error: {type(e).__name__}"
+                log.info("listen ended: %s: %s", type(e).__name__, e)
             self.session.cancel()
             pump.cancel()
         finally:
@@ -175,11 +261,18 @@ class ListenConnection:
                 raise WebSocketDisconnect()
 
     async def _receive(self) -> None:
+        idle = self.settings.idle_timeout_seconds
         while True:
-            msg = await self.ws.receive()
+            try:
+                msg = await asyncio.wait_for(self.ws.receive(), idle) if idle > 0 else await self.ws.receive()
+            except asyncio.TimeoutError:
+                self.end_reason = "idle_timeout"
+                await self.error("IDLE_TIMEOUT", f"no audio or KeepAlive for {idle:.0f} s", 1011)
+                raise _Closed() from None
             if msg["type"] == "websocket.disconnect":
                 raise WebSocketDisconnect()
             if msg.get("bytes"):
+                self.audio_bytes += len(msg["bytes"])
                 self.session.send_audio(msg["bytes"])
                 continue
             if not msg.get("text"):
@@ -192,6 +285,8 @@ class ListenConnection:
             if kind == "CloseStream":
                 self.session.finish()
                 return
+            if kind == "KeepAlive":
+                continue
             if kind == "ForceEndTurn":
                 await self.send_turn_events(self.tm.force_end())
             elif kind == "Configure":
@@ -232,5 +327,11 @@ class ListenConnection:
                 return
 
 
-async def handle_listen(ws: WebSocket, scheduler: Optional[Scheduler], engine, settings) -> None:
-    await ListenConnection(ws, scheduler, engine, settings).run()
+def _client(ws: WebSocket) -> Optional[str]:
+    c = ws.client
+    return f"{c.host}:{c.port}" if c else None
+
+
+async def handle_listen(ws: WebSocket, scheduler: Optional[Scheduler], engine, settings,
+                        gate: Optional[Gate] = None) -> None:
+    await ListenConnection(ws, scheduler, engine, settings, gate).run()

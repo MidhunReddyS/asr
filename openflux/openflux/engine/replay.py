@@ -49,7 +49,7 @@ def replay(engine, audio: np.ndarray, packet_s: float = 0.02, params: Optional[T
             out.ticks.append(tick)
             u = tick.stt
             add(tm.on_tick(TickIn(start=u.start, end=u.end, pieces=list(u.pieces), eou=bool(u.eou),
-                                  vad_silence_s=tick.vad_silence_s, final=True)))
+                                  vad_silence_s=tick.vad_silence_s, vad_speech_s=tick.vad_speech_s, final=True)))
 
     def run_ready() -> None:
         while s.ready():
@@ -57,7 +57,7 @@ def replay(engine, audio: np.ndarray, packet_s: float = 0.02, params: Optional[T
             out.ticks.append(tick)
             u = tick.stt
             add(tm.on_tick(TickIn(start=u.start, end=u.end, pieces=list(u.pieces), eou=bool(u.eou),
-                                  vad_silence_s=tick.vad_silence_s)))
+                                  vad_silence_s=tick.vad_silence_s, vad_speech_s=tick.vad_speech_s)))
             if s._future is not None:
                 s._future.result()  # wait: deterministic
             sig = engine.take_turn_signal(s)

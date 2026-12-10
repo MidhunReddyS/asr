@@ -4,6 +4,7 @@ Phase 0: /health, /ready, background model loading.
 Phase 2: one Scheduler thread owns the GPU; /debug/stream exposes raw per-step output.
 Phase 3: /v2/listen (Flux-style turn events) replaces /debug/stream for clients.
 Phase 5: any STT adapter (openflux.stt) + Silero VAD + Smart Turn.
+Phase 6: API keys (openflux/auth.py), JSON logs, drain on shutdown (run it with openflux/serve.py).
 """
 
 from __future__ import annotations
@@ -16,18 +17,21 @@ from typing import Optional
 
 import os
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from openflux.auth import KeyStore, presented_key
 from openflux.config import settings
+from openflux.gate import Gate
 from openflux.listen import handle_listen
+from openflux.logs import setup_logging
 from openflux.protocol import Error
 from openflux.scheduler import ClosedEvent, ErrorEvent, Scheduler, SchedulerFull, TickEvent, TurnSignalEvent
 from openflux.stt.base import pieces_text
 from openflux.session import Session
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+setup_logging(settings.log_format, settings.log_level)
 log = logging.getLogger("openflux")
 
 
@@ -36,9 +40,31 @@ class _State:
     scheduler: Optional[Scheduler] = None
     load_error: Optional[str] = None
     device: Optional[str] = None  # GPU the STT model runs on (for /stats), if any
+    gate: Gate = Gate()  # API keys, live sessions, draining (rebuilt from settings at startup)
 
 
 state = _State()
+
+
+# ---- hooks for openflux/serve.py (graceful shutdown) ----------------------------------------------
+def begin_drain(grace_s: float) -> int:
+    return state.gate.begin_drain(grace_s)
+
+
+def live_sessions() -> int:
+    return len(state.gate.connections)
+
+
+def close_all_sessions() -> None:
+    state.gate.close_all()
+
+
+def _authorized(headers, subprotocols=()) -> bool:
+    """For /stats and /debug/stream: same keys as /v2/listen (no limit counted)."""
+    if not state.gate.keys.enabled:
+        return True
+    key, _ = presented_key(headers, list(subprotocols))
+    return state.gate.keys.lookup(key) is not None
 
 
 async def _load_models() -> None:
@@ -64,6 +90,8 @@ async def _load_models() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    state.gate = Gate(KeyStore.from_settings(settings))
+    log.info("API keys: %s", f"{len(state.gate.keys)} key(s)" if state.gate.keys.enabled else "off (no keys set)")
     # Load in the background so /health answers (and the container stays "alive") during the
     # multi-minute first download; /ready flips to 200 when done.
     task = asyncio.create_task(_load_models()) if settings.load_models else None
@@ -85,17 +113,20 @@ async def health() -> dict:
 @app.get("/ready")
 async def ready() -> JSONResponse:
     e, sch = state.engine, state.scheduler
+    ok = sch is not None and not state.gate.draining
     body = {
-        "ready": sch is not None,
+        "ready": ok,
+        "draining": state.gate.draining,
         "stt_backend": settings.stt_backend,
         "asr_model": settings.asr_model,
         "error": state.load_error,
+        "auth": state.gate.keys.enabled,
     }
     if sch is not None:
         body["streams"] = _stream_stats(sch)
         if hasattr(e, "describe"):
             body["engine"] = e.describe()
-    return JSONResponse(body, status_code=200 if sch is not None else 503)
+    return JSONResponse(body, status_code=200 if ok else 503)
 
 
 def _stream_stats(sch: Scheduler) -> dict:
@@ -120,8 +151,10 @@ def _gpu_stats() -> Optional[dict]:
 
 
 @app.get("/stats")
-async def stats() -> JSONResponse:
+async def stats(request: Request) -> JSONResponse:
     """Live load metrics for the demo page and bench/load_test.py (polled about once a second)."""
+    if not _authorized(request.headers):
+        return JSONResponse({"error": "UNAUTHORIZED"}, status_code=401)
     sch = state.scheduler
     if sch is None:
         return JSONResponse({"ready": False, "error": state.load_error}, status_code=503)
@@ -170,7 +203,10 @@ async def debug_stream(ws: WebSocket) -> None:
     """Raw engine output: one {"type":"Tick"} per STT step, and {"type":"TurnSignal"} when Smart Turn
     has judged a pause. Audio: linear16, 16 kHz, mono.
     Send {"type":"CloseStream"} to flush; the server closes the socket when done."""
-    await ws.accept()
+    if not _authorized(ws.headers, ws.scope.get("subprotocols") or []):
+        return await ws.close(code=1008)
+    sp = ws.scope.get("subprotocols") or []
+    await ws.accept(subprotocol="token" if sp[:1] == ["token"] else None)
     if not settings.debug_endpoints:
         return await _reject(ws, "NOT_ENABLED", "set OPENFLUX_DEBUG_ENDPOINTS=1", 1008)
     if state.scheduler is None:
@@ -207,7 +243,7 @@ async def debug_stream(ws: WebSocket) -> None:
 # ---- /v2/listen (Phase 3): Flux-style turn events ----------------------------------------------------
 @app.websocket("/v2/listen")
 async def listen(ws: WebSocket) -> None:
-    await handle_listen(ws, state.scheduler, state.engine, settings)
+    await handle_listen(ws, state.scheduler, state.engine, settings, state.gate)
 
 
 # ---- browser demo at / ---------------------------------------------------------------------------------

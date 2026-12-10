@@ -28,7 +28,10 @@ from typing import Optional
 
 from openflux.stt.base import Piece, join_pieces
 
-# Words a finished sentence rarely ends with (English). Lowers Smart Turn's "complete".
+# Words a finished sentence rarely ends with (English). Lowers Smart Turn's "complete" (it hears only
+# the audio, and on a mid-sentence pause it often says "complete": P >= 0.7 at 41% of the hesitations
+# in bench/turnset). Kept short on purpose: "log in", "yes I do", "where are you from" end sentences;
+# for those the STT's punctuation decides (see TurnManager._ends_with_filler).
 FILLERS = frozenset("""and but or so because um uh er erm hmm the a an to of with for like i my your our
 their his her if that then which who when where while um-hmm""".split())
 
@@ -57,6 +60,14 @@ class ConfidenceConfig:
     # and decides on the complete transcript. Without it: wait until no new text for `settle_s`.
     finalize: bool = False
     finalize_wait_s: float = 0.48  # give up waiting for a flush after this much audio
+    # Start a turn once the VAD has heard this much continuous speech, before the STT has any words
+    # (it emits a word ~0.8 s after it is said, too late to interrupt a talking bot). 0: start on
+    # the first word. A turn started this way that gets no words ends with an empty EndOfTurn
+    # (trigger "no_words") once a pause comes and a flush turns up nothing.
+    start_speech_s: float = 0.0
+    # The STT punctuates (Nemotron does): a flushed transcript without . ? ! counts as unfinished.
+    punctuation: bool = False
+    empty_wait_s: float = 0.8  # without a flush: silence before an empty turn is given up
     settle_s: float = 0.16
     # Speech the VAD hears this long after a model end-of-utterance means the speaker went on
     # (the EOU can fire while the VAD still hears the end of the word).
@@ -70,6 +81,7 @@ class TickIn:
     pieces: list[Piece]
     eou: bool = False  # the STT model's own end-of-utterance signal fired in this step
     vad_silence_s: float = 0.0  # VAD silence at the end of this step
+    vad_speech_s: float = 0.0  # VAD continuous speech at the end of this step
     final: bool = False  # the STT flushed: all text for the audio so far is in (finalize)
 
 
@@ -90,7 +102,7 @@ class TurnEventOut:
     transcript: str
     words: list[Word]
     end_of_turn_confidence: float
-    trigger: Optional[str] = None  # EndOfTurn only: model | timeout | manual | end_of_stream
+    trigger: Optional[str] = None  # EndOfTurn only: model | timeout | manual | end_of_stream | no_words
 
 
 class State(str, Enum):
@@ -118,7 +130,9 @@ class TurnManager:
 
     def _reset_turn(self) -> None:
         self.turn = _Turn()
-        self.t_last_word: Optional[float] = None  # step end when the last word arrived
+        self.t_last_word: Optional[float] = None  # step end when the last word arrived (None: no words yet)
+        self.t_start = 0.0  # step end when the turn started
+        self.speech_start: Optional[float] = None  # VAD speech start, for a turn the VAD started
         self.t_last_text: Optional[float] = None  # step end when the STT last emitted any text
         self.t_eou: Optional[float] = None  # model end-of-utterance after the last speech
         self.eou_ref = 0.0  # VAD speech after this audio time makes t_eou stale
@@ -145,9 +159,15 @@ class TurnManager:
 
         if self.state == State.IDLE:
             if not self.turn.pieces:
+                if 0 < self.cfg.start_speech_s <= t.vad_speech_s + 1e-9:
+                    # the VAD hears a speaker: start now, the words follow
+                    self.state = State.IN_TURN
+                    self.t_start = t.end
+                    self.speech_start = t.end - t.vad_speech_s
+                    return [self._event("StartOfTurn")]
                 return []  # silence, or an end-of-utterance with no words: nothing to end
             self.state = State.IN_TURN
-            self.t_last_word = t.end
+            self.t_start = self.t_last_word = t.end
             if t.eou:
                 self._set_eou()
             return [self._event("StartOfTurn")]
@@ -159,7 +179,7 @@ class TurnManager:
         if words:
             self.t_last_word = t.end
             resumed = self.state == State.EAGER and self._stale_decision
-        if t.eou and self.t_eou is None:
+        if t.eou and self.t_eou is None and self.t_last_word is not None:
             self._set_eou()
 
         if resumed:
@@ -221,14 +241,16 @@ class TurnManager:
         self.params = params
 
     # ---- confidence -------------------------------------------------------------------------
-    def confidence(self) -> float:
+    def confidence(self, text: bool = True) -> float:
+        """End-of-turn confidence now. text=False: without the check of the transcript (used to
+        decide whether to flush the STT, which brings out the text that check needs)."""
         c = self.cfg
         if self.state == State.IDLE or self.t_last_word is None:
             return 0.0
         s = self.silence
         base: Optional[float] = None
         if self.turn_p is not None and self.now >= self.turn_p_at - 1e-9:
-            base = self.turn_p * (c.filler_penalty if self._ends_with_filler() else 1.0)
+            base = self.turn_p * (c.filler_penalty if text and self._ends_with_filler() else 1.0)
         if self.t_eou is not None:
             if base is None:  # model EOU, no verdict (yet): eager range unless the VAD is the 2nd opinion
                 base = c.agree_confidence if (not c.turn_signals and s >= c.stop_s) else c.model_eou_confidence
@@ -241,20 +263,30 @@ class TurnManager:
         return min(1.0, base + (1.0 - base) * min(1.0, s / c.fallback_s))
 
     def _ends_with_filler(self) -> bool:
+        """The transcript so far does not read as a finished sentence: it ends in a filler or
+        conjunction, or (an STT that punctuates, with its text flushed) without . ? !"""
         words = [w for w in join_pieces(self.turn.pieces) if not all(p.punct for p in w)]
         if not words:
             return False
         last = "".join(p.text for p in words[-1]).strip(".,?!:;").lower()
-        return last in FILLERS
+        if last in FILLERS:
+            return True
+        if self.cfg.punctuation and self._finalized:
+            tail = "".join(p.text for p in self.turn.pieces).rstrip()
+            return not tail.endswith((".", "?", "!"))
+        return False
 
     # ---- helpers ----------------------------------------------------------------------------
     def _decide(self, allow_update: bool) -> list[TurnEventOut]:
+        if self.t_last_word is None:
+            return self._decide_without_words()
         conf = self.confidence()
         p = self.params
         # The last word may not be out of the STT yet. Ask for a flush (finalize), or wait until the
         # text has stopped for a step.
         lowest = min(p.eot_threshold, p.eager_eot_threshold if p.eager_eot_threshold is not None else 1.0)
-        if self.cfg.finalize and not self._finalized and self.state == State.IN_TURN and conf >= lowest:
+        if (self.cfg.finalize and not self._finalized and self.state == State.IN_TURN
+                and self.confidence(text=False) >= lowest):
             if self._finalize_at is None:
                 self._finalize_at = self.now
                 self.finalize_requested = True
@@ -278,6 +310,26 @@ class TurnManager:
         if allow_update and self.now - self.t_last_msg >= self.cfg.update_interval_s - 1e-9:
             return [self._event("Update")]
         return []
+
+    def _decide_without_words(self) -> list[TurnEventOut]:
+        """A turn the VAD started that has no words yet: wait for them while the speaker goes on;
+        in a pause, flush the STT for any word still inside it, and end the turn empty if none."""
+        c = self.cfg
+        if (self.now - self.t_start) * 1000 >= self.params.eot_timeout_ms:
+            return [self._end("no_words")]  # noise the VAD takes for speech, with no words in it
+        if self.silence < c.stop_s - 1e-9:
+            return []
+        if c.finalize:
+            if not self._finalized:
+                if self._finalize_at is None:
+                    self._finalize_at = self.now
+                    self.finalize_requested = True
+                    self.finalize_until = round(self.now, 3)
+                if self.now - self._finalize_at < c.finalize_wait_s - 1e-9:
+                    return []
+        elif self.silence < c.empty_wait_s - 1e-9:
+            return []
+        return [self._end("no_words")]
 
     def _time_pieces(self, t: TickIn) -> list[Piece]:
         """A piece's time is when the STT emitted it: on mic speech up to ~0.8 s after it was said,
@@ -316,7 +368,8 @@ class TurnManager:
         return TurnEventOut(
             event=name,
             turn_index=self.turn_index,
-            audio_window_start=round(words[0].start if words else self.now, 3),
+            audio_window_start=round(words[0].start if words else
+                                     self.speech_start if self.speech_start is not None else self.now, 3),
             audio_window_end=round(self.now, 3),
             transcript=transcript,
             words=words,
